@@ -25,10 +25,7 @@ public sealed class DockerPostgreSqlMatrixTests
    {
       var conn = GetConnectionString();
 
-      if (string.IsNullOrWhiteSpace(conn))
-      {
-         return;
-      }
+      Skip.When(string.IsNullOrWhiteSpace(conn), "Set BESKAR_TEST_PG_CONN to run live PostgreSQL integration tests.");
 
       var prefix = UniquePrefix("mx");
       await using var store = new PostgreSqlLeaseStore(new PostgreSqlLeaseStoreOptions
@@ -63,10 +60,7 @@ public sealed class DockerPostgreSqlMatrixTests
    {
       var conn = GetConnectionString();
 
-      if (string.IsNullOrWhiteSpace(conn))
-      {
-         return;
-      }
+      Skip.When(string.IsNullOrWhiteSpace(conn), "Set BESKAR_TEST_PG_CONN to run live PostgreSQL integration tests.");
 
       var prefix = UniquePrefix("inj");
       await using var store = new PostgreSqlLeaseStore(new PostgreSqlLeaseStoreOptions
@@ -94,10 +88,7 @@ public sealed class DockerPostgreSqlMatrixTests
    {
       var conn = GetConnectionString();
 
-      if (string.IsNullOrWhiteSpace(conn))
-      {
-         return;
-      }
+      Skip.When(string.IsNullOrWhiteSpace(conn), "Set BESKAR_TEST_PG_CONN to run live PostgreSQL integration tests.");
 
       var prefix = UniquePrefix("ls");
       await using var store = new PostgreSqlLeaseStore(new PostgreSqlLeaseStoreOptions
@@ -132,10 +123,7 @@ public sealed class DockerPostgreSqlMatrixTests
    {
       var conn = GetConnectionString();
 
-      if (string.IsNullOrWhiteSpace(conn))
-      {
-         return;
-      }
+      Skip.When(string.IsNullOrWhiteSpace(conn), "Set BESKAR_TEST_PG_CONN to run live PostgreSQL integration tests.");
 
       var prefix = UniquePrefix("sat");
       await using var store = new PostgreSqlLeaseStore(new PostgreSqlLeaseStoreOptions

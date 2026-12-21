@@ -242,6 +242,7 @@ public sealed class LeaseManager : ILeaseManager
          }
          catch
          {
+            // ignored
          }
       }
 
@@ -273,6 +274,7 @@ public sealed class LeaseManager : ILeaseManager
          }
          catch
          {
+            // ignored
          }
       }
 
@@ -322,6 +324,7 @@ public sealed class LeaseManager : ILeaseManager
          }
          catch
          {
+            // ignored
          }
       }
 
@@ -371,6 +374,7 @@ public sealed class LeaseManager : ILeaseManager
          }
          catch
          {
+            // ignored
          }
       }
    }
@@ -862,6 +866,7 @@ public sealed class LeaseManager : ILeaseManager
          }
          catch
          {
+            // ignored
          }
       }
    }

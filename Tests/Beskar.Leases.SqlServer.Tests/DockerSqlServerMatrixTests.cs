@@ -25,10 +25,7 @@ public sealed class DockerSqlServerMatrixTests
    {
       var conn = GetConnectionString();
 
-      if (string.IsNullOrWhiteSpace(conn))
-      {
-         return;
-      }
+      Skip.When(string.IsNullOrWhiteSpace(conn), "Set BESKAR_TEST_SQLSERVER_CONN to run live SQL Server integration tests.");
 
       var prefix = UniquePrefix("mx");
       await using var store = new SqlServerLeaseStore(new SqlServerLeaseStoreOptions
@@ -62,10 +59,7 @@ public sealed class DockerSqlServerMatrixTests
    {
       var conn = GetConnectionString();
 
-      if (string.IsNullOrWhiteSpace(conn))
-      {
-         return;
-      }
+      Skip.When(string.IsNullOrWhiteSpace(conn), "Set BESKAR_TEST_SQLSERVER_CONN to run live SQL Server integration tests.");
 
       var prefix = UniquePrefix("inj");
       await using var store = new SqlServerLeaseStore(new SqlServerLeaseStoreOptions
@@ -93,10 +87,7 @@ public sealed class DockerSqlServerMatrixTests
    {
       var conn = GetConnectionString();
 
-      if (string.IsNullOrWhiteSpace(conn))
-      {
-         return;
-      }
+      Skip.When(string.IsNullOrWhiteSpace(conn), "Set BESKAR_TEST_SQLSERVER_CONN to run live SQL Server integration tests.");
 
       var prefix = UniquePrefix("ls");
       await using var store = new SqlServerLeaseStore(new SqlServerLeaseStoreOptions
@@ -130,10 +121,7 @@ public sealed class DockerSqlServerMatrixTests
    {
       var conn = GetConnectionString();
 
-      if (string.IsNullOrWhiteSpace(conn))
-      {
-         return;
-      }
+      Skip.When(string.IsNullOrWhiteSpace(conn), "Set BESKAR_TEST_SQLSERVER_CONN to run live SQL Server integration tests.");
 
       var prefix = UniquePrefix("sat");
       await using var store = new SqlServerLeaseStore(new SqlServerLeaseStoreOptions

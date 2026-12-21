@@ -136,6 +136,7 @@ public sealed class LeaderElectionRunner : ILeaderElection
          }
          catch (OperationCanceledException) when (linkedCts.IsCancellationRequested)
          {
+            // ignored
          }
          finally
          {
@@ -164,6 +165,7 @@ public sealed class LeaderElectionRunner : ILeaderElection
       }
       catch (ObjectDisposedException)
       {
+         // ignored
       }
 
       var active = Interlocked.Exchange(ref _currentLease, null);

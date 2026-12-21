@@ -56,26 +56,86 @@ public sealed class SqlServerSqlAndSecurityTests
       await Assert.That(sql.HoldersTable).IsEqualTo($"[{schema}].[{prefix}_Holders]");
       await Assert.That(sql.CreateSchemaSql).Contains($"CREATE TABLE {sql.FencesTable}");
       await Assert.That(sql.CreateSchemaSql).Contains($"CREATE TABLE {sql.HoldersTable}");
+      await Assert.That(sql.CreateSchemaSql).Contains("ResourceHash BINARY(32) NOT NULL");
+      await Assert.That(sql.CreateSchemaSql).Contains("COLLATE Latin1_General_100_BIN2");
+      await Assert.That(sql.CreateSchemaSql).Contains("PRIMARY KEY CLUSTERED (ResourceHash)");
+      await Assert.That(sql.CreateSchemaSql).Contains("PRIMARY KEY CLUSTERED (ResourceHash, LeaseId)");
+      await Assert.That(sql.CreateSchemaSql).Contains("sp_getapplock");
+      await Assert.That(sql.CreateSchemaSql).Contains("THROW 50002");
+      await Assert.That(sql.TryAcquireBatchSql).Contains("SYSUTCDATETIME()");
+      await Assert.That(sql.TryAcquireBatchSql).Contains("@duplicateLease = 0");
       await Assert.That(sql.TryAcquireBatchSql).Contains("IF @lockResult < 0");
       await Assert.That(sql.TryAcquireBatchSql).Contains("ROLLBACK TRAN");
       await Assert.That(sql.TryAcquireBatchSql).Contains("THROW 50001");
       await Assert.That(sql.UpgradeBatchSql).Contains("IF @lockResult < 0");
       await Assert.That(sql.DowngradeBatchSql).Contains("IF @lockResult < 0");
+      await Assert.That(sql.RenewSql).Contains("OUTPUT INSERTED.ExpiresAtTicks");
+      await Assert.That(sql.ReleaseSql).Contains("ExpiresAtTicks > @nowTicks");
+      await Assert.That(sql.ForceRevokeAllSql).Contains("ExpiresAtTicks > @nowTicks");
+      await Assert.That(sql.ForceRevokeSingleSql).Contains("ExpiresAtTicks > @nowTicks");
       await Assert.That(sql.RevokeByOwnerSql).Contains("OUTPUT DELETED.ResourceKind");
+      await Assert.That(sql.RevokeByOwnerSql).Contains("ExpiresAtTicks > @nowTicks");
    }
 
    [Test]
-   public async Task FormatAppLockResourceNameBoundsLongKeysTo255Characters()
+   public async Task FormatAppLockResourceNameProducesFixedCaseSensitiveSha256Identifier()
    {
-      var shortRes = LeaseResource.Entity("order", "42");
+      var lowerRes = LeaseResource.Entity("order", "42");
+      var upperRes = LeaseResource.Entity("ORDER", "42");
       var longRes = LeaseResource.Custom(new string('s', 200), new string('k', 200));
 
-      var shortName = SqlServerAppLockLeaseStore.FormatAppLockResourceName(shortRes);
+      var lowerName = SqlServerAppLockLeaseStore.FormatAppLockResourceName(lowerRes);
+      var upperName = SqlServerAppLockLeaseStore.FormatAppLockResourceName(upperRes);
       var longName = SqlServerAppLockLeaseStore.FormatAppLockResourceName(longRes);
 
-      await Assert.That(shortName).IsEqualTo("Entity:order:42");
+      await Assert.That(lowerName.StartsWith("bsklse:", StringComparison.Ordinal)).IsTrue();
+      await Assert.That(lowerName.Length).IsEqualTo(71);
+      await Assert.That(lowerName).IsEqualTo(SqlServerAppLockLeaseStore.FormatAppLockResourceName(lowerRes));
+      await Assert.That(lowerName).IsNotEqualTo(upperName);
+      await Assert.That(longName.Length).IsEqualTo(71);
       await Assert.That(longName.Length).IsLessThanOrEqualTo(255);
-      await Assert.That(longName.StartsWith("bsklse:", StringComparison.Ordinal)).IsTrue();
+   }
+
+   [Test]
+   public async Task AppLockStoreRejectsDowngradeFailClosedAndExposesSerializedFencingSequence()
+   {
+      await using var appLock = new SqlServerAppLockLeaseStore(new SqlServerLeaseStoreOptions
+      {
+         ConnectionString = "Server=127.0.0.1,1;Database=never;User Id=x;Password=y;Encrypt=False",
+         SchemaName = "leasing",
+         TablePrefix = "AppLocks"
+      });
+
+      var res = LeaseResource.Entity("order", "99");
+      var downgrade = await appLock.DowngradeAsync(res, "l1", new FencingToken(1UL), TimeSpan.FromSeconds(10));
+
+      await Assert.That(downgrade.Failed).IsTrue();
+      await Assert.That(downgrade.Error.Code).IsEqualTo(LeaseErrorCode.InvalidModeTransition);
+      await Assert.That(appLock.FenceSequence).IsEqualTo("[leasing].[AppLocks_AppLockFenceSeq]");
+      await Assert.That(appLock.CreateSequenceSql).Contains("sp_getapplock");
+      await Assert.That(appLock.CreateSequenceSql).Contains("CREATE SEQUENCE [leasing].[AppLocks_AppLockFenceSeq]");
+   }
+
+   [Test]
+   public async Task TransactionLockNameIsBoundedCaseSensitiveAndDisjointFromAppLockNames()
+   {
+      await using var store = new SqlServerLeaseStore(new SqlServerLeaseStoreOptions
+      {
+         ConnectionString = "Server=127.0.0.1,1;Database=never;User Id=x;Password=y;Encrypt=False",
+         SchemaName = new string('s', 48),
+         TablePrefix = new string('t', 48)
+      });
+
+      var lower = LeaseResource.Custom(new string('a', 250), new string('b', 250));
+      var upper = LeaseResource.Custom(new string('A', 250), new string('b', 250));
+
+      var txLower = store.BuildTransactionLockName(lower);
+      var txUpper = store.BuildTransactionLockName(upper);
+      var appLower = SqlServerAppLockLeaseStore.FormatAppLockResourceName(lower);
+
+      await Assert.That(txLower.Length).IsLessThanOrEqualTo(255);
+      await Assert.That(txLower).IsNotEqualTo(txUpper);
+      await Assert.That(txLower).IsNotEqualTo(appLower);
    }
 
    [Test]

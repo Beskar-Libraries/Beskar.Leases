@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Data;
-using System.Globalization;
 using Beskar.Leases.Contracts.Enums;
 using Beskar.Leases.Contracts.Interfaces;
 using Beskar.Leases.Contracts.Models;
@@ -12,33 +11,152 @@ namespace Beskar.Leases.SqlServer;
 
 /// <summary>
 /// Native SQL Server session-scoped application lock <see cref="ILeaseStore"/> powered by
-/// <c>sp_getapplock</c> and <c>sp_releaseapplock</c> supporting <see cref="LeaseMode.Exclusive"/>
-/// and <see cref="LeaseMode.Read"/> (Shared) locks with zero tables and automatic server cleanup on disconnect.
+/// <c>sp_getapplock</c> and <c>sp_releaseapplock</c>, SHA-256 case-sensitive resource names,
+/// cluster-wide monotonic fencing tokens backed by a SQL Server <c>SEQUENCE</c>, and automatic server cleanup on disconnect.
 /// </summary>
 public sealed class SqlServerAppLockLeaseStore : ILeaseStore
 {
-   private readonly string _connectionString;
+   private readonly SqlServerLeaseStoreOptions _options;
    private readonly TimeProvider _timeProvider;
-   private readonly ConcurrentDictionary<string, SqlServerAppLockHeldConnection> _held = [];
-   private ulong _localToken;
+   private readonly ConcurrentDictionary<string, SqlServerAppLockHeldConnection> _held = new(StringComparer.Ordinal);
+   private readonly SemaphoreSlim _initGate = new(1, 1);
+   private readonly string _acquireBatchSql;
+   private readonly string _upgradeBatchSql;
+   private readonly string _pingSql;
+   private volatile bool _sequenceInitialized;
    private int _disposed;
 
-   /// <summary>Initializes a new <see cref="SqlServerAppLockLeaseStore"/>.</summary>
+   /// <summary>Initializes a new <see cref="SqlServerAppLockLeaseStore"/> from a connection string.</summary>
    public SqlServerAppLockLeaseStore(string connectionString, TimeProvider? timeProvider = null)
+      : this(new SqlServerLeaseStoreOptions { ConnectionString = connectionString }, timeProvider)
    {
-      ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
-
-      _connectionString = connectionString;
-      _timeProvider = timeProvider ?? TimeProvider.System;
    }
 
-   /// <summary>Formats the bounded 255-character SQL Server <c>sp_getapplock</c> resource identifier.</summary>
-   public static string FormatAppLockResourceName(LeaseResource resource)
+   /// <summary>Initializes a new <see cref="SqlServerAppLockLeaseStore"/> from store options.</summary>
+   public SqlServerAppLockLeaseStore(SqlServerLeaseStoreOptions options, TimeProvider? timeProvider = null)
    {
-      var canonical = resource.ToCanonicalKey();
-      return canonical.Length <= 255
-         ? canonical
-         : $"bsklse:{resource.ComputeHash64().ToString("x16", CultureInfo.InvariantCulture)}";
+      ArgumentNullException.ThrowIfNull(options);
+
+      var cloned = options.Clone();
+
+      if (string.IsNullOrWhiteSpace(cloned.ConnectionString))
+      {
+         throw new ArgumentException("SQL Server ConnectionString must be provided.", nameof(options));
+      }
+
+      SqlServerLeaseSql.ValidateIdentifier(cloned.SchemaName, nameof(options.SchemaName));
+      SqlServerLeaseSql.ValidateIdentifier(cloned.TablePrefix, nameof(options.TablePrefix));
+
+      _options = cloned;
+      _timeProvider = timeProvider ?? TimeProvider.System;
+      FenceSequence = $"[{cloned.SchemaName}].[{cloned.TablePrefix}_AppLockFenceSeq]";
+
+      CreateSequenceSql = $"""
+         SET NOCOUNT ON;
+         SET XACT_ABORT ON;
+         BEGIN TRAN;
+
+         DECLARE @seqLock INT;
+         EXEC @seqLock = sp_getapplock @Resource = N'bsklse_seq:{cloned.SchemaName}:{cloned.TablePrefix}', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 30000;
+         IF @seqLock < 0
+         BEGIN
+            ROLLBACK TRAN;
+            THROW 50002, N'Failed to acquire SQL Server sequence initialization lock.', 1;
+         END;
+
+         IF OBJECT_ID(N'{FenceSequence}', N'SO') IS NULL
+         BEGIN
+            CREATE SEQUENCE {FenceSequence} AS BIGINT START WITH 1 INCREMENT BY 1;
+         END;
+
+         COMMIT TRAN;
+         """;
+
+      _acquireBatchSql = $"""
+         SET NOCOUNT ON;
+         DECLARE @lockResult INT;
+         EXEC @lockResult = sp_getapplock @Resource = @Resource, @LockMode = @LockMode, @LockOwner = 'Session', @LockTimeout = 0;
+         IF @lockResult >= 0
+         BEGIN
+            {SqlServerLeaseSql.ServerClockDeclarationSql}
+            SELECT @lockResult AS LockResult, NEXT VALUE FOR {FenceSequence} AS FencingToken, @nowTicks AS NowTicks;
+         END
+         ELSE
+         BEGIN
+            SELECT @lockResult AS LockResult, CAST(0 AS BIGINT) AS FencingToken, CAST(0 AS BIGINT) AS NowTicks;
+         END;
+         """;
+
+      _upgradeBatchSql = $"""
+         SET NOCOUNT ON;
+         DECLARE @lockResult INT;
+         EXEC @lockResult = sp_getapplock @Resource = @Resource, @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 0;
+         IF @lockResult >= 0
+         BEGIN
+            EXEC sp_releaseapplock @Resource = @Resource, @LockOwner = 'Session';
+            {SqlServerLeaseSql.ServerClockDeclarationSql}
+            SELECT @lockResult AS LockResult, NEXT VALUE FOR {FenceSequence} AS FencingToken, @nowTicks AS NowTicks;
+         END
+         ELSE
+         BEGIN
+            SELECT @lockResult AS LockResult, CAST(0 AS BIGINT) AS FencingToken, CAST(0 AS BIGINT) AS NowTicks;
+         END;
+         """;
+
+      _pingSql = $"""
+         SET NOCOUNT ON;
+         {SqlServerLeaseSql.ServerClockDeclarationSql}
+         SELECT @nowTicks;
+         """;
+   }
+
+   /// <summary>Gets the bracket-quoted SQL Server sequence identifier used for cluster-wide monotonic fencing tokens.</summary>
+   public string FenceSequence { get; }
+
+   /// <summary>Gets the DDL batch creating the cluster-wide monotonic fencing sequence.</summary>
+   public string CreateSequenceSql { get; }
+
+   /// <summary>Formats a fixed-length, case-sensitive SHA-256 SQL Server <c>sp_getapplock</c> resource identifier.</summary>
+   public static string FormatAppLockResourceName(LeaseResource resource)
+      => $"bsklse:{resource.ComputeSha256Hex()}";
+
+   /// <summary>Creates the cluster-wide fencing sequence if it does not already exist.</summary>
+   public async ValueTask EnsureSequenceAsync(CancellationToken ct = default)
+   {
+      if (Volatile.Read(ref _disposed) != 0)
+      {
+         throw new ObjectDisposedException(nameof(SqlServerAppLockLeaseStore));
+      }
+
+      if (_sequenceInitialized)
+      {
+         return;
+      }
+
+      await _initGate.WaitAsync(ct).ConfigureAwait(false);
+
+      try
+      {
+         if (Volatile.Read(ref _disposed) != 0)
+         {
+            throw new ObjectDisposedException(nameof(SqlServerAppLockLeaseStore));
+         }
+
+         if (_sequenceInitialized)
+         {
+            return;
+         }
+
+         await using var conn = new SqlConnection(_options.ConnectionString);
+         await conn.OpenAsync(ct).ConfigureAwait(false);
+         await using var cmd = new SqlCommand(CreateSequenceSql, conn);
+         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+         _sequenceInitialized = true;
+      }
+      finally
+      {
+         _initGate.Release();
+      }
    }
 
    /// <inheritdoc />
@@ -70,38 +188,52 @@ public sealed class SqlServerAppLockLeaseStore : ILeaseStore
          return new(validation.Error);
       }
 
+      if (_held.ContainsKey(request.LeaseId))
+      {
+         return new(LeaseError.AlreadyHeld(request.Resource));
+      }
+
       var resourceName = FormatAppLockResourceName(request.Resource);
       var lockMode = request.Mode == LeaseMode.Read ? "Shared" : "Exclusive";
       SqlConnection? conn = null;
+      var handedOff = false;
 
       try
       {
-         conn = new SqlConnection(_connectionString);
+         await EnsureSequenceIfEnabledAsync(ct).ConfigureAwait(false);
+
+         conn = new SqlConnection(_options.ConnectionString);
          await conn.OpenAsync(ct).ConfigureAwait(false);
 
-         await using var cmd = new SqlCommand("sp_getapplock", conn) { CommandType = CommandType.StoredProcedure };
+         await using var cmd = new SqlCommand(_acquireBatchSql, conn);
          cmd.Parameters.Add("@Resource", SqlDbType.NVarChar, 255).Value = resourceName;
          cmd.Parameters.Add("@LockMode", SqlDbType.VarChar, 32).Value = lockMode;
-         cmd.Parameters.Add("@LockOwner", SqlDbType.VarChar, 32).Value = "Session";
-         cmd.Parameters.Add("@LockTimeout", SqlDbType.Int).Value = 0;
+         AddNowParam(cmd);
 
-         var returnParam = cmd.Parameters.Add("@ReturnVal", SqlDbType.Int);
-         returnParam.Direction = ParameterDirection.ReturnValue;
+         var lockCode = -1;
+         var rawToken = 0L;
+         var nowTicks = 0L;
 
-         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-         var code = (int)returnParam.Value;
-
-         if (code < 0)
+         await using (var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
          {
-            await conn.DisposeAsync().ConfigureAwait(false);
+            if (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+               lockCode = reader.GetInt32(0);
+               rawToken = reader.GetInt64(1);
+               nowTicks = reader.GetInt64(2);
+            }
+         }
+
+         if (lockCode < 0 || rawToken <= 0)
+         {
             return new(LeaseError.AlreadyHeld(request.Resource));
          }
 
-         var now = _timeProvider.GetUtcNow();
+         var now = new DateTimeOffset(nowTicks, TimeSpan.Zero);
          var expires = AddTimeSpanSaturating(now, request.Ttl);
-         var token = new FencingToken(Interlocked.Increment(ref _localToken));
+         var token = new FencingToken(unchecked((ulong)rawToken));
 
-         _held[request.LeaseId] = new SqlServerAppLockHeldConnection
+         var held = new SqlServerAppLockHeldConnection
          {
             Connection = conn,
             Resource = request.Resource,
@@ -115,16 +247,33 @@ public sealed class SqlServerAppLockLeaseStore : ILeaseStore
             Metadata = request.Metadata
          };
 
+         if (Volatile.Read(ref _disposed) != 0)
+         {
+            await ReleaseAndDisposeSafeAsync(conn, resourceName).ConfigureAwait(false);
+            conn = null;
+            return new(LeaseError.StoreDisposed());
+         }
+
+         if (!_held.TryAdd(request.LeaseId, held))
+         {
+            await ReleaseAndDisposeSafeAsync(conn, resourceName).ConfigureAwait(false);
+            conn = null;
+            return new(LeaseError.AlreadyHeld(request.Resource));
+         }
+
+         handedOff = true;
          return new(new LeaseGrant(request.Resource, request.Mode, request.OwnerId, request.LeaseId, token, now, expires, 1, 1));
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
-         if (conn is not null)
+         return new(LeaseError.StoreUnavailable($"SQL Server sp_getapplock failed: {ex.Message}"));
+      }
+      finally
+      {
+         if (!handedOff && conn is not null)
          {
             await conn.DisposeAsync().ConfigureAwait(false);
          }
-
-         return new(LeaseError.StoreUnavailable($"SQL Server sp_getapplock failed: {ex.Message}"));
       }
    }
 
@@ -148,25 +297,49 @@ public sealed class SqlServerAppLockLeaseStore : ILeaseStore
          return new(ttlValidation.Error);
       }
 
-      if (!_held.TryGetValue(leaseId, out var held) || held.FencingToken != fencingToken || held.Resource != resource)
+      if (!_held.TryGetValue(leaseId, out var held) || held.Resource != resource)
       {
          return new(LeaseError.LeaseLost(resource));
       }
+
+      await held.Gate.WaitAsync(ct).ConfigureAwait(false);
+      var connectionBroken = false;
 
       try
       {
-         await using var ping = new SqlCommand("SELECT 1;", held.Connection);
-         await ping.ExecuteScalarAsync(ct).ConfigureAwait(false);
+         if (held.Released || held.FencingToken != fencingToken || held.Resource != resource)
+         {
+            return new(LeaseError.LeaseLost(resource));
+         }
 
-         var newExp = AddTimeSpanSaturating(_timeProvider.GetUtcNow(), ttl);
+         await using var ping = new SqlCommand(_pingSql, held.Connection);
+         AddNowParam(ping);
+         var scalar = await ping.ExecuteScalarAsync(ct).ConfigureAwait(false);
+         var nowTicks = scalar is long ticks ? ticks : _timeProvider.GetUtcNow().UtcTicks;
+
+         var newExp = AddTimeSpanSaturating(new DateTimeOffset(nowTicks, TimeSpan.Zero), ttl);
          held.ExpiresAtUtc = newExp;
          return new(newExp);
       }
-      catch
+      catch (OperationCanceledException)
+      {
+         throw;
+      }
+      catch (Exception)
+      {
+         connectionBroken = true;
+      }
+      finally
+      {
+         held.Gate.Release();
+      }
+
+      if (connectionBroken)
       {
          await ReleaseAsync(resource, leaseId, fencingToken, CancellationToken.None).ConfigureAwait(false);
-         return new(LeaseError.LeaseLost(resource));
       }
+
+      return new(LeaseError.LeaseLost(resource));
    }
 
    /// <inheritdoc />
@@ -176,35 +349,32 @@ public sealed class SqlServerAppLockLeaseStore : ILeaseStore
       FencingToken fencingToken,
       CancellationToken ct = default)
    {
-      if (!_held.TryRemove(leaseId, out var held))
+      if (!_held.TryGetValue(leaseId, out var held))
       {
          return Volatile.Read(ref _disposed) != 0
             ? new(LeaseError.StoreDisposed())
             : new(LeaseError.LeaseLost(resource));
       }
 
-      if (held.FencingToken != fencingToken || held.Resource != resource)
-      {
-         _held.TryAdd(leaseId, held);
-         return new(LeaseError.LeaseLost(resource));
-      }
+      await held.Gate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
 
       try
       {
-         await using var cmd = new SqlCommand("sp_releaseapplock", held.Connection) { CommandType = CommandType.StoredProcedure };
-         cmd.Parameters.Add("@Resource", SqlDbType.NVarChar, 255).Value = held.AppLockResourceName;
-         cmd.Parameters.Add("@LockOwner", SqlDbType.VarChar, 32).Value = "Session";
-         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-      }
-      catch
-      {
+         if (held.Released || held.FencingToken != fencingToken || held.Resource != resource)
+         {
+            return new(LeaseError.LeaseLost(resource));
+         }
+
+         held.Released = true;
+         _held.TryRemove(new KeyValuePair<string, SqlServerAppLockHeldConnection>(leaseId, held));
+
+         await ReleaseAndDisposeSafeAsync(held.Connection, held.AppLockResourceName).ConfigureAwait(false);
+         return new();
       }
       finally
       {
-         await held.Connection.DisposeAsync().ConfigureAwait(false);
+         held.Gate.Release();
       }
-
-      return new();
    }
 
    /// <inheritdoc />
@@ -227,40 +397,50 @@ public sealed class SqlServerAppLockLeaseStore : ILeaseStore
          return new(ttlValidation.Error);
       }
 
-      if (!_held.TryGetValue(leaseId, out var held) || held.FencingToken != fencingToken || held.Resource != resource)
+      if (!_held.TryGetValue(leaseId, out var held) || held.Resource != resource)
       {
          return new(LeaseError.LeaseLost(resource));
       }
 
-      if (held.Mode != LeaseMode.Read)
-      {
-         return new(LeaseError.InvalidModeTransition("Only active Read leases can be upgraded to Exclusive."));
-      }
+      await held.Gate.WaitAsync(ct).ConfigureAwait(false);
 
       try
       {
-         await using var upgradeCmd = new SqlCommand("sp_getapplock", held.Connection) { CommandType = CommandType.StoredProcedure };
+         if (held.Released || held.FencingToken != fencingToken || held.Resource != resource)
+         {
+            return new(LeaseError.LeaseLost(resource));
+         }
+
+         if (held.Mode != LeaseMode.Read)
+         {
+            return new(LeaseError.InvalidModeTransition("Only active Read leases can be upgraded to Exclusive."));
+         }
+
+         await using var upgradeCmd = new SqlCommand(_upgradeBatchSql, held.Connection);
          upgradeCmd.Parameters.Add("@Resource", SqlDbType.NVarChar, 255).Value = held.AppLockResourceName;
-         upgradeCmd.Parameters.Add("@LockMode", SqlDbType.VarChar, 32).Value = "Exclusive";
-         upgradeCmd.Parameters.Add("@LockOwner", SqlDbType.VarChar, 32).Value = "Session";
-         upgradeCmd.Parameters.Add("@LockTimeout", SqlDbType.Int).Value = 0;
-         var returnParam = upgradeCmd.Parameters.Add("@ReturnVal", SqlDbType.Int);
-         returnParam.Direction = ParameterDirection.ReturnValue;
+         AddNowParam(upgradeCmd);
 
-         await upgradeCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+         var lockCode = -1;
+         var rawToken = 0L;
+         var nowTicks = 0L;
 
-         if ((int)returnParam.Value < 0)
+         await using (var reader = await upgradeCmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
+         {
+            if (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+               lockCode = reader.GetInt32(0);
+               rawToken = reader.GetInt64(1);
+               nowTicks = reader.GetInt64(2);
+            }
+         }
+
+         if (lockCode < 0 || rawToken <= 0)
          {
             return new(LeaseError.UpgradeBlocked(resource));
          }
 
-         await using var releaseExtra = new SqlCommand("sp_releaseapplock", held.Connection) { CommandType = CommandType.StoredProcedure };
-         releaseExtra.Parameters.Add("@Resource", SqlDbType.NVarChar, 255).Value = held.AppLockResourceName;
-         releaseExtra.Parameters.Add("@LockOwner", SqlDbType.VarChar, 32).Value = "Session";
-         await releaseExtra.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-
-         var newToken = new FencingToken(Interlocked.Increment(ref _localToken));
-         var newExp = AddTimeSpanSaturating(_timeProvider.GetUtcNow(), ttl);
+         var newToken = new FencingToken(unchecked((ulong)rawToken));
+         var newExp = AddTimeSpanSaturating(new DateTimeOffset(nowTicks, TimeSpan.Zero), ttl);
          held.Mode = LeaseMode.Exclusive;
          held.FencingToken = newToken;
          held.ExpiresAtUtc = newExp;
@@ -271,10 +451,14 @@ public sealed class SqlServerAppLockLeaseStore : ILeaseStore
       {
          return new(LeaseError.StoreUnavailable($"SQL Server sp_getapplock upgrade failed: {ex.Message}"));
       }
+      finally
+      {
+         held.Gate.Release();
+      }
    }
 
    /// <inheritdoc />
-   public async ValueTask<Result<LeaseGrant, LeaseError>> DowngradeAsync(
+   public ValueTask<Result<LeaseGrant, LeaseError>> DowngradeAsync(
       LeaseResource resource,
       string leaseId,
       FencingToken fencingToken,
@@ -283,62 +467,18 @@ public sealed class SqlServerAppLockLeaseStore : ILeaseStore
    {
       if (Volatile.Read(ref _disposed) != 0)
       {
-         return new(LeaseError.StoreDisposed());
+         return ValueTask.FromResult<Result<LeaseGrant, LeaseError>>(new(LeaseError.StoreDisposed()));
       }
 
       var ttlValidation = LeaseValidation.ValidateTtl(ttl);
 
       if (ttlValidation.Failed)
       {
-         return new(ttlValidation.Error);
+         return ValueTask.FromResult<Result<LeaseGrant, LeaseError>>(new(ttlValidation.Error));
       }
 
-      if (!_held.TryGetValue(leaseId, out var held) || held.FencingToken != fencingToken || held.Resource != resource)
-      {
-         return new(LeaseError.LeaseLost(resource));
-      }
-
-      if (held.Mode != LeaseMode.Exclusive)
-      {
-         return new(LeaseError.InvalidModeTransition("Only active Exclusive leases can be downgraded to Read."));
-      }
-
-      try
-      {
-         await using var releaseCmd = new SqlCommand("sp_releaseapplock", held.Connection) { CommandType = CommandType.StoredProcedure };
-         releaseCmd.Parameters.Add("@Resource", SqlDbType.NVarChar, 255).Value = held.AppLockResourceName;
-         releaseCmd.Parameters.Add("@LockOwner", SqlDbType.VarChar, 32).Value = "Session";
-         await releaseCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-
-         await using var sharedCmd = new SqlCommand("sp_getapplock", held.Connection) { CommandType = CommandType.StoredProcedure };
-         sharedCmd.Parameters.Add("@Resource", SqlDbType.NVarChar, 255).Value = held.AppLockResourceName;
-         sharedCmd.Parameters.Add("@LockMode", SqlDbType.VarChar, 32).Value = "Shared";
-         sharedCmd.Parameters.Add("@LockOwner", SqlDbType.VarChar, 32).Value = "Session";
-         sharedCmd.Parameters.Add("@LockTimeout", SqlDbType.Int).Value = 0;
-         var returnParam = sharedCmd.Parameters.Add("@ReturnVal", SqlDbType.Int);
-         returnParam.Direction = ParameterDirection.ReturnValue;
-
-         await sharedCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-
-         if ((int)returnParam.Value < 0)
-         {
-            _held.TryRemove(leaseId, out _);
-            await held.Connection.DisposeAsync().ConfigureAwait(false);
-            return new(LeaseError.LeaseLost(resource));
-         }
-
-         var newToken = new FencingToken(Interlocked.Increment(ref _localToken));
-         var newExp = AddTimeSpanSaturating(_timeProvider.GetUtcNow(), ttl);
-         held.Mode = LeaseMode.Read;
-         held.FencingToken = newToken;
-         held.ExpiresAtUtc = newExp;
-
-         return new(new LeaseGrant(resource, LeaseMode.Read, held.OwnerId, leaseId, newToken, held.AcquiredAtUtc, newExp, 1, 1));
-      }
-      catch (Exception ex) when (ex is not OperationCanceledException)
-      {
-         return new(LeaseError.StoreUnavailable($"SQL Server sp_getapplock downgrade failed: {ex.Message}"));
-      }
+      return ValueTask.FromResult<Result<LeaseGrant, LeaseError>>(new(
+         LeaseError.InvalidModeTransition("SQL Server sp_getapplock does not support atomic exclusive-to-shared downgrade without releasing the lock; use SqlServerLeaseStore for atomic downgrades.")));
    }
 
    /// <inheritdoc />
@@ -506,6 +646,59 @@ public sealed class SqlServerAppLockLeaseStore : ILeaseStore
       foreach (var pair in _held)
       {
          await ReleaseAsync(pair.Value.Resource, pair.Key, pair.Value.FencingToken, CancellationToken.None).ConfigureAwait(false);
+      }
+   }
+
+   private ValueTask EnsureSequenceIfEnabledAsync(CancellationToken ct)
+      => _options.AutoCreateSchema && !_sequenceInitialized ? EnsureSequenceAsync(ct) : ValueTask.CompletedTask;
+
+   private void AddNowParam(SqlCommand cmd)
+      => cmd.Parameters.Add("@now", SqlDbType.BigInt).Value =
+         _options.UseClientClock ? _timeProvider.GetUtcNow().UtcTicks : DBNull.Value;
+
+   private static async ValueTask ReleaseAndDisposeSafeAsync(SqlConnection connection, string resourceName)
+   {
+      var released = false;
+
+      try
+      {
+         if (connection.State == ConnectionState.Open)
+         {
+            await using var cmd = new SqlCommand("sp_releaseapplock", connection)
+            {
+               CommandType = CommandType.StoredProcedure,
+               CommandTimeout = 5
+            };
+            cmd.Parameters.Add("@Resource", SqlDbType.NVarChar, 255).Value = resourceName;
+            cmd.Parameters.Add("@LockOwner", SqlDbType.VarChar, 32).Value = "Session";
+            await cmd.ExecuteNonQueryAsync(CancellationToken.None).ConfigureAwait(false);
+            released = true;
+         }
+      }
+      catch
+      {
+         // ignored
+      }
+
+      if (!released && connection.State == ConnectionState.Open)
+      {
+         try
+         {
+            SqlConnection.ClearPool(connection);
+         }
+         catch
+         {
+            // ignored
+         }
+      }
+
+      try
+      {
+         await connection.DisposeAsync().ConfigureAwait(false);
+      }
+      catch
+      {
+         // ignored
       }
    }
 

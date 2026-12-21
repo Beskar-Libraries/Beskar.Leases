@@ -87,6 +87,7 @@ internal sealed class MultiLeaseHandle : IMultiLeaseHandle
          }
          catch
          {
+            // ignored
          }
       }
 

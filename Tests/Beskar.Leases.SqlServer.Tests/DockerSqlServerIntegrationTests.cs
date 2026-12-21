@@ -23,10 +23,7 @@ public sealed class DockerSqlServerIntegrationTests
    {
       var conn = GetConnectionString();
 
-      if (string.IsNullOrWhiteSpace(conn))
-      {
-         return;
-      }
+      Skip.When(string.IsNullOrWhiteSpace(conn), "Set BESKAR_TEST_SQLSERVER_CONN to run live SQL Server integration tests.");
 
       var prefix = UniquePrefix("full");
       await using var store = new SqlServerLeaseStore(new SqlServerLeaseStoreOptions
@@ -93,10 +90,7 @@ public sealed class DockerSqlServerIntegrationTests
    {
       var conn = GetConnectionString();
 
-      if (string.IsNullOrWhiteSpace(conn))
-      {
-         return;
-      }
+      Skip.When(string.IsNullOrWhiteSpace(conn), "Set BESKAR_TEST_SQLSERVER_CONN to run live SQL Server integration tests.");
 
       var prefix = UniquePrefix("conc");
       await using var store = new SqlServerLeaseStore(new SqlServerLeaseStoreOptions
@@ -156,10 +150,7 @@ public sealed class DockerSqlServerIntegrationTests
    {
       var conn = GetConnectionString();
 
-      if (string.IsNullOrWhiteSpace(conn))
-      {
-         return;
-      }
+      Skip.When(string.IsNullOrWhiteSpace(conn), "Set BESKAR_TEST_SQLSERVER_CONN to run live SQL Server integration tests.");
 
       await using var storeA = new SqlServerAppLockLeaseStore(conn);
       await using var storeB = new SqlServerAppLockLeaseStore(conn);
@@ -181,6 +172,6 @@ public sealed class DockerSqlServerIntegrationTests
       await Assert.That(blockedB.Error.Code).IsEqualTo(LeaseErrorCode.AlreadyHeld);
       await Assert.That(wrongTokenRel.Error.Code).IsEqualTo(LeaseErrorCode.LeaseLost);
       await Assert.That(validRel.IsSuccess).IsTrue();
-      await Assert.That(g2.FencingToken.IsValid).IsTrue();
+      await Assert.That(g2.FencingToken).IsGreaterThan(g1.FencingToken);
    }
 }

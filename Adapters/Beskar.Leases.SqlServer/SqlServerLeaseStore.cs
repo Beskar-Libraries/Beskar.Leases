@@ -1,5 +1,4 @@
 using System.Data;
-using System.Globalization;
 using Beskar.Leases.Contracts.Enums;
 using Beskar.Leases.Contracts.Interfaces;
 using Beskar.Leases.Contracts.Models;
@@ -11,8 +10,9 @@ namespace Beskar.Leases.SqlServer;
 
 /// <summary>
 /// Cluster-ready SQL Server <see cref="ILeaseStore"/> using single-roundtrip atomic T-SQL batches
-/// serialized per resource via fail-closed transaction-scoped <c>sp_getapplock</c>, strictly monotonic
-/// fencing tokens, reader-writer upgrade/downgrade, counting semaphores, and bulk owner revocation.
+/// serialized per resource via fail-closed transaction-scoped <c>sp_getapplock</c>, authoritative
+/// server UTC timestamps, SHA-256 clustered keys with binary collation, strictly monotonic fencing tokens,
+/// reader-writer upgrade/downgrade, counting semaphores, and bulk owner revocation.
 /// </summary>
 public sealed class SqlServerLeaseStore : ILeaseStore
 {
@@ -27,14 +27,16 @@ public sealed class SqlServerLeaseStore : ILeaseStore
    {
       ArgumentNullException.ThrowIfNull(options);
 
-      if (string.IsNullOrWhiteSpace(options.ConnectionString))
+      var cloned = options.Clone();
+
+      if (string.IsNullOrWhiteSpace(cloned.ConnectionString))
       {
          throw new ArgumentException("SQL Server ConnectionString must be provided.", nameof(options));
       }
 
-      _options = options;
+      _options = cloned;
       _timeProvider = timeProvider ?? TimeProvider.System;
-      Sql = new SqlServerLeaseSql(options.SchemaName, options.TablePrefix);
+      Sql = new SqlServerLeaseSql(cloned.SchemaName, cloned.TablePrefix);
    }
 
    /// <summary>Gets the precompiled T-SQL statement catalog used by this store.</summary>
@@ -57,6 +59,11 @@ public sealed class SqlServerLeaseStore : ILeaseStore
 
       try
       {
+         if (Volatile.Read(ref _disposed) != 0)
+         {
+            throw new ObjectDisposedException(nameof(SqlServerLeaseStore));
+         }
+
          if (_initialized)
          {
             return;
@@ -102,8 +109,6 @@ public sealed class SqlServerLeaseStore : ILeaseStore
       {
          await EnsureInitializedIfEnabledAsync(ct).ConfigureAwait(false);
 
-         var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
-         var expiresTicks = AddTicksSaturating(nowTicks, request.Ttl.Ticks);
          var effectiveMax = request.Mode == LeaseMode.Semaphore ? request.MaxConcurrency : 1;
 
          await using var conn = new SqlConnection(_options.ConnectionString);
@@ -112,13 +117,12 @@ public sealed class SqlServerLeaseStore : ILeaseStore
          await using var cmd = new SqlCommand(Sql.TryAcquireBatchSql, conn);
          cmd.Parameters.Add("@lockName", SqlDbType.NVarChar, 255).Value = BuildTransactionLockName(request.Resource);
          AddResourceParams(cmd, request.Resource);
-         cmd.Parameters.Add("@now", SqlDbType.BigInt).Value = nowTicks;
+         AddNowParam(cmd);
+         cmd.Parameters.Add("@ttlTicks", SqlDbType.BigInt).Value = request.Ttl.Ticks;
          cmd.Parameters.Add("@mode", SqlDbType.TinyInt).Value = (byte)request.Mode;
          cmd.Parameters.Add("@maxConc", SqlDbType.Int).Value = effectiveMax;
          cmd.Parameters.Add("@leaseId", SqlDbType.NVarChar, 128).Value = request.LeaseId;
          cmd.Parameters.Add("@ownerId", SqlDbType.NVarChar, 128).Value = request.OwnerId;
-         cmd.Parameters.Add("@acquired", SqlDbType.BigInt).Value = nowTicks;
-         cmd.Parameters.Add("@expires", SqlDbType.BigInt).Value = expiresTicks;
          cmd.Parameters.Add("@meta", SqlDbType.NVarChar, 1024).Value = (object?)request.Metadata ?? DBNull.Value;
 
          await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
@@ -130,6 +134,8 @@ public sealed class SqlServerLeaseStore : ILeaseStore
 
          var tokenValue = unchecked((ulong)reader.GetInt64(1));
          var activeHolders = reader.GetInt32(2);
+         var acquiredTicks = reader.GetInt64(3);
+         var expiresTicks = reader.GetInt64(4);
 
          return new(new LeaseGrant(
             request.Resource,
@@ -137,7 +143,7 @@ public sealed class SqlServerLeaseStore : ILeaseStore
             request.OwnerId,
             request.LeaseId,
             new FencingToken(tokenValue),
-            new DateTimeOffset(nowTicks, TimeSpan.Zero),
+            new DateTimeOffset(acquiredTicks, TimeSpan.Zero),
             new DateTimeOffset(expiresTicks, TimeSpan.Zero),
             activeHolders,
             effectiveMax));
@@ -172,22 +178,23 @@ public sealed class SqlServerLeaseStore : ILeaseStore
       {
          await EnsureInitializedIfEnabledAsync(ct).ConfigureAwait(false);
 
-         var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
-         var newExpires = AddTicksSaturating(nowTicks, ttl.Ticks);
-
          await using var conn = new SqlConnection(_options.ConnectionString);
          await conn.OpenAsync(ct).ConfigureAwait(false);
          await using var cmd = new SqlCommand(Sql.RenewSql, conn);
          AddResourceParams(cmd, resource);
+         AddNowParam(cmd);
+         cmd.Parameters.Add("@ttlTicks", SqlDbType.BigInt).Value = ttl.Ticks;
          cmd.Parameters.Add("@leaseId", SqlDbType.NVarChar, 128).Value = leaseId;
          cmd.Parameters.Add("@token", SqlDbType.BigInt).Value = unchecked((long)fencingToken.Value);
-         cmd.Parameters.Add("@now", SqlDbType.BigInt).Value = nowTicks;
-         cmd.Parameters.Add("@newExpires", SqlDbType.BigInt).Value = newExpires;
 
-         var affected = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-         return affected == 0
-            ? new(LeaseError.LeaseLost(resource))
-            : new(new DateTimeOffset(newExpires, TimeSpan.Zero));
+         var scalar = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+
+         if (scalar is null || scalar is DBNull)
+         {
+            return new(LeaseError.LeaseLost(resource));
+         }
+
+         return new(new DateTimeOffset((long)scalar, TimeSpan.Zero));
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
@@ -215,6 +222,7 @@ public sealed class SqlServerLeaseStore : ILeaseStore
          await conn.OpenAsync(ct).ConfigureAwait(false);
          await using var cmd = new SqlCommand(Sql.ReleaseSql, conn);
          AddResourceParams(cmd, resource);
+         AddNowParam(cmd);
          cmd.Parameters.Add("@leaseId", SqlDbType.NVarChar, 128).Value = leaseId;
          cmd.Parameters.Add("@token", SqlDbType.BigInt).Value = unchecked((long)fencingToken.Value);
 
@@ -251,19 +259,16 @@ public sealed class SqlServerLeaseStore : ILeaseStore
       {
          await EnsureInitializedIfEnabledAsync(ct).ConfigureAwait(false);
 
-         var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
-         var newExpires = AddTicksSaturating(nowTicks, ttl.Ticks);
-
          await using var conn = new SqlConnection(_options.ConnectionString);
          await conn.OpenAsync(ct).ConfigureAwait(false);
 
          await using var cmd = new SqlCommand(Sql.UpgradeBatchSql, conn);
          cmd.Parameters.Add("@lockName", SqlDbType.NVarChar, 255).Value = BuildTransactionLockName(resource);
          AddResourceParams(cmd, resource);
-         cmd.Parameters.Add("@now", SqlDbType.BigInt).Value = nowTicks;
+         AddNowParam(cmd);
+         cmd.Parameters.Add("@ttlTicks", SqlDbType.BigInt).Value = ttl.Ticks;
          cmd.Parameters.Add("@leaseId", SqlDbType.NVarChar, 128).Value = leaseId;
          cmd.Parameters.Add("@token", SqlDbType.BigInt).Value = unchecked((long)fencingToken.Value);
-         cmd.Parameters.Add("@newExpires", SqlDbType.BigInt).Value = newExpires;
 
          await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
 
@@ -276,6 +281,7 @@ public sealed class SqlServerLeaseStore : ILeaseStore
          var ownerId = reader.GetString(1);
          var acquiredTicks = reader.GetInt64(2);
          var newToken = unchecked((ulong)reader.GetInt64(3));
+         var expiresTicks = reader.GetInt64(4);
 
          return status switch
          {
@@ -289,7 +295,7 @@ public sealed class SqlServerLeaseStore : ILeaseStore
                leaseId,
                new FencingToken(newToken),
                new DateTimeOffset(acquiredTicks, TimeSpan.Zero),
-               new DateTimeOffset(newExpires, TimeSpan.Zero),
+               new DateTimeOffset(expiresTicks, TimeSpan.Zero),
                1,
                1))
          };
@@ -324,19 +330,16 @@ public sealed class SqlServerLeaseStore : ILeaseStore
       {
          await EnsureInitializedIfEnabledAsync(ct).ConfigureAwait(false);
 
-         var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
-         var newExpires = AddTicksSaturating(nowTicks, ttl.Ticks);
-
          await using var conn = new SqlConnection(_options.ConnectionString);
          await conn.OpenAsync(ct).ConfigureAwait(false);
 
          await using var cmd = new SqlCommand(Sql.DowngradeBatchSql, conn);
          cmd.Parameters.Add("@lockName", SqlDbType.NVarChar, 255).Value = BuildTransactionLockName(resource);
          AddResourceParams(cmd, resource);
-         cmd.Parameters.Add("@now", SqlDbType.BigInt).Value = nowTicks;
+         AddNowParam(cmd);
+         cmd.Parameters.Add("@ttlTicks", SqlDbType.BigInt).Value = ttl.Ticks;
          cmd.Parameters.Add("@leaseId", SqlDbType.NVarChar, 128).Value = leaseId;
          cmd.Parameters.Add("@token", SqlDbType.BigInt).Value = unchecked((long)fencingToken.Value);
-         cmd.Parameters.Add("@newExpires", SqlDbType.BigInt).Value = newExpires;
 
          await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
 
@@ -349,6 +352,7 @@ public sealed class SqlServerLeaseStore : ILeaseStore
          var ownerId = reader.GetString(1);
          var acquiredTicks = reader.GetInt64(2);
          var newToken = unchecked((ulong)reader.GetInt64(3));
+         var expiresTicks = reader.GetInt64(4);
 
          return status switch
          {
@@ -361,7 +365,7 @@ public sealed class SqlServerLeaseStore : ILeaseStore
                leaseId,
                new FencingToken(newToken),
                new DateTimeOffset(acquiredTicks, TimeSpan.Zero),
-               new DateTimeOffset(newExpires, TimeSpan.Zero),
+               new DateTimeOffset(expiresTicks, TimeSpan.Zero),
                1,
                1))
          };
@@ -392,6 +396,7 @@ public sealed class SqlServerLeaseStore : ILeaseStore
          await conn.OpenAsync(ct).ConfigureAwait(false);
          await using var cmd = new SqlCommand(sqlText, conn);
          AddResourceParams(cmd, resource);
+         AddNowParam(cmd);
 
          if (!string.IsNullOrEmpty(leaseId))
          {
@@ -433,6 +438,7 @@ public sealed class SqlServerLeaseStore : ILeaseStore
          await conn.OpenAsync(ct).ConfigureAwait(false);
          await using var cmd = new SqlCommand(Sql.RevokeByOwnerSql, conn);
          cmd.Parameters.Add("@ownerId", SqlDbType.NVarChar, 128).Value = ownerId;
+         AddNowParam(cmd);
 
          await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
 
@@ -468,7 +474,7 @@ public sealed class SqlServerLeaseStore : ILeaseStore
          await conn.OpenAsync(ct).ConfigureAwait(false);
          await using var cmd = new SqlCommand(Sql.InspectSql, conn);
          AddResourceParams(cmd, resource);
-         cmd.Parameters.Add("@now", SqlDbType.BigInt).Value = _timeProvider.GetUtcNow().UtcTicks;
+         AddNowParam(cmd);
 
          await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
 
@@ -504,7 +510,7 @@ public sealed class SqlServerLeaseStore : ILeaseStore
          await using var conn = new SqlConnection(_options.ConnectionString);
          await conn.OpenAsync(ct).ConfigureAwait(false);
          await using var cmd = new SqlCommand(Sql.ListActiveSql, conn);
-         cmd.Parameters.Add("@now", SqlDbType.BigInt).Value = _timeProvider.GetUtcNow().UtcTicks;
+         AddNowParam(cmd);
          cmd.Parameters.Add("@kind", SqlDbType.TinyInt).Value = kindFilter.HasValue ? (byte)kindFilter.Value : DBNull.Value;
 
          await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
@@ -555,7 +561,7 @@ public sealed class SqlServerLeaseStore : ILeaseStore
          await conn.OpenAsync(ct).ConfigureAwait(false);
          await using var cmd = new SqlCommand(Sql.ListByOwnerSql, conn);
          cmd.Parameters.Add("@ownerId", SqlDbType.NVarChar, 128).Value = ownerId;
-         cmd.Parameters.Add("@now", SqlDbType.BigInt).Value = _timeProvider.GetUtcNow().UtcTicks;
+         AddNowParam(cmd);
 
          await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
 
@@ -587,7 +593,7 @@ public sealed class SqlServerLeaseStore : ILeaseStore
          await using var conn = new SqlConnection(_options.ConnectionString);
          await conn.OpenAsync(ct).ConfigureAwait(false);
          await using var cmd = new SqlCommand(Sql.PurgeExpiredSql, conn);
-         cmd.Parameters.Add("@now", SqlDbType.BigInt).Value = _timeProvider.GetUtcNow().UtcTicks;
+         AddNowParam(cmd);
 
          var deleted = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
          return new(deleted);
@@ -601,29 +607,23 @@ public sealed class SqlServerLeaseStore : ILeaseStore
    /// <inheritdoc />
    public ValueTask DisposeAsync()
    {
-      if (Interlocked.Exchange(ref _disposed, 1) != 0)
-      {
-         return ValueTask.CompletedTask;
-      }
-
-      _initGate.Dispose();
+      Interlocked.Exchange(ref _disposed, 1);
       return ValueTask.CompletedTask;
    }
 
-   private string BuildTransactionLockName(LeaseResource resource)
-      => $"bsklse_tx:{Sql.SchemaName}:{Sql.TablePrefix}:{resource.ComputeHash64().ToString("x16", CultureInfo.InvariantCulture)}";
+   internal string BuildTransactionLockName(LeaseResource resource)
+      => $"bsklse_tx:{Sql.SchemaName}:{Sql.TablePrefix}:{resource.ComputeSha256Hex()}";
 
    private ValueTask EnsureInitializedIfEnabledAsync(CancellationToken ct)
       => _options.AutoCreateSchema && !_initialized ? EnsureSchemaAsync(ct) : ValueTask.CompletedTask;
 
-   private static long AddTicksSaturating(long nowTicks, long deltaTicks)
-   {
-      var maxTicks = DateTimeOffset.MaxValue.UtcTicks;
-      return deltaTicks >= maxTicks - nowTicks ? maxTicks : nowTicks + deltaTicks;
-   }
+   private void AddNowParam(SqlCommand cmd)
+      => cmd.Parameters.Add("@now", SqlDbType.BigInt).Value =
+         _options.UseClientClock ? _timeProvider.GetUtcNow().UtcTicks : DBNull.Value;
 
    private static void AddResourceParams(SqlCommand cmd, LeaseResource resource)
    {
+      cmd.Parameters.Add("@resourceHash", SqlDbType.Binary, 32).Value = resource.ComputeSha256();
       cmd.Parameters.Add("@kind", SqlDbType.TinyInt).Value = (byte)resource.Kind;
       cmd.Parameters.Add("@scope", SqlDbType.NVarChar, 256).Value = resource.Scope;
       cmd.Parameters.Add("@key", SqlDbType.NVarChar, 256).Value = resource.Key;

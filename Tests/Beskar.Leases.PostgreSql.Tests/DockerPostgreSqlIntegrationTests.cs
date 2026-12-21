@@ -26,10 +26,7 @@ public sealed class DockerPostgreSqlIntegrationTests
    {
       var conn = GetConnectionString();
 
-      if (string.IsNullOrWhiteSpace(conn))
-      {
-         return;
-      }
+      Skip.When(string.IsNullOrWhiteSpace(conn), "Set BESKAR_TEST_PG_CONN to run live PostgreSQL integration tests.");
 
       var prefix = UniquePrefix(unlogged ? "unlog" : "log");
       await using var store = new PostgreSqlLeaseStore(new PostgreSqlLeaseStoreOptions
@@ -64,10 +61,7 @@ public sealed class DockerPostgreSqlIntegrationTests
    {
       var conn = GetConnectionString();
 
-      if (string.IsNullOrWhiteSpace(conn))
-      {
-         return;
-      }
+      Skip.When(string.IsNullOrWhiteSpace(conn), "Set BESKAR_TEST_PG_CONN to run live PostgreSQL integration tests.");
 
       var prefix = UniquePrefix("rw");
       await using var store = new PostgreSqlLeaseStore(new PostgreSqlLeaseStoreOptions
@@ -119,10 +113,7 @@ public sealed class DockerPostgreSqlIntegrationTests
    {
       var conn = GetConnectionString();
 
-      if (string.IsNullOrWhiteSpace(conn))
-      {
-         return;
-      }
+      Skip.When(string.IsNullOrWhiteSpace(conn), "Set BESKAR_TEST_PG_CONN to run live PostgreSQL integration tests.");
 
       var prefix = UniquePrefix("conc");
       await using var store = new PostgreSqlLeaseStore(new PostgreSqlLeaseStoreOptions
@@ -183,10 +174,7 @@ public sealed class DockerPostgreSqlIntegrationTests
    {
       var conn = GetConnectionString();
 
-      if (string.IsNullOrWhiteSpace(conn))
-      {
-         return;
-      }
+      Skip.When(string.IsNullOrWhiteSpace(conn), "Set BESKAR_TEST_PG_CONN to run live PostgreSQL integration tests.");
 
       await using var storeA = new PostgresAdvisoryLeaseStore(new PostgreSqlLeaseStoreOptions { ConnectionString = conn });
       await using var storeB = new PostgresAdvisoryLeaseStore(new PostgreSqlLeaseStoreOptions { ConnectionString = conn });
@@ -208,7 +196,7 @@ public sealed class DockerPostgreSqlIntegrationTests
       await Assert.That(blockedB.Error.Code).IsEqualTo(LeaseErrorCode.AlreadyHeld);
       await Assert.That(wrongTokenRel.Error.Code).IsEqualTo(LeaseErrorCode.LeaseLost);
       await Assert.That(validRel.IsSuccess).IsTrue();
-      await Assert.That(g2.FencingToken.IsValid).IsTrue();
+      await Assert.That(g2.FencingToken).IsGreaterThan(g1.FencingToken);
    }
 
    [Test]
@@ -216,10 +204,7 @@ public sealed class DockerPostgreSqlIntegrationTests
    {
       var conn = GetConnectionString();
 
-      if (string.IsNullOrWhiteSpace(conn))
-      {
-         return;
-      }
+      Skip.When(string.IsNullOrWhiteSpace(conn), "Set BESKAR_TEST_PG_CONN to run live PostgreSQL integration tests.");
 
       var prefix = UniquePrefix("ln");
       var channel = $"ch_{Guid.NewGuid():N}"[..20];

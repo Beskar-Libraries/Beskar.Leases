@@ -16,6 +16,9 @@ public sealed class SqliteLeaseStoreOptions
    /// <summary>Gets or sets a value indicating whether WAL journal mode is enabled on disk-backed databases.</summary>
    public bool EnableWalMode { get; set; } = true;
 
+   /// <summary>Gets or sets a value indicating whether WAL mode uses <c>PRAGMA synchronous = FULL</c> for power-loss durability. Defaults to <c>true</c>.</summary>
+   public bool FullSynchronousWal { get; set; } = true;
+
    /// <summary>Gets or sets the SQLite busy timeout in milliseconds. Defaults to 5000 ms.</summary>
    public int BusyTimeoutMilliseconds { get; set; } = 5000;
 
@@ -49,5 +52,16 @@ public sealed class SqliteLeaseStoreOptions
          ConnectionString = "Data Source=:memory:",
          TablePrefix = tablePrefix,
          EnableWalMode = false
+      };
+
+   internal SqliteLeaseStoreOptions Clone()
+      => new()
+      {
+         ConnectionString = ConnectionString,
+         TablePrefix = TablePrefix,
+         EnableWalMode = EnableWalMode,
+         FullSynchronousWal = FullSynchronousWal,
+         BusyTimeoutMilliseconds = BusyTimeoutMilliseconds,
+         AutoCreateSchema = AutoCreateSchema
       };
 }

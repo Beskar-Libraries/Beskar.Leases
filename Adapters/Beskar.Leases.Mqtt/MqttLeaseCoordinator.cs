@@ -239,6 +239,7 @@ public sealed class MqttLeaseCoordinator : IAsyncDisposable
       }
       catch (OperationCanceledException)
       {
+         // ignored
       }
       catch (Exception)
       {

@@ -30,9 +30,9 @@ public sealed class SqliteLeaseStore : ILeaseStore
       ArgumentNullException.ThrowIfNull(options);
       ArgumentException.ThrowIfNullOrWhiteSpace(options.ConnectionString);
 
-      _options = options;
+      _options = options.Clone();
       _timeProvider = timeProvider ?? TimeProvider.System;
-      Sql = new SqliteLeaseSql(options.TablePrefix);
+      Sql = new SqliteLeaseSql(_options.TablePrefix);
    }
 
    /// <summary>Gets the precompiled SQL statement catalog used by this store.</summary>
@@ -113,6 +113,7 @@ public sealed class SqliteLeaseStore : ILeaseStore
             var activeCount = 0;
             LeaseMode activeMode = 0;
             var activeMaxConcurrency = effectiveMax;
+            var duplicateLeaseId = false;
 
             await using (var checkCmd = conn.CreateCommand())
             {
@@ -124,19 +125,33 @@ public sealed class SqliteLeaseStore : ILeaseStore
 
                while (await reader.ReadAsync(ct).ConfigureAwait(false))
                {
+                  var rowMode = (LeaseMode)reader.GetByte(0);
+                  var rowMax = reader.GetInt32(1);
+                  var rowLeaseId = reader.GetString(2);
+
                   if (activeCount == 0)
                   {
-                     activeMode = (LeaseMode)reader.GetByte(0);
-                     activeMaxConcurrency = reader.GetInt32(1);
+                     activeMode = rowMode;
+                  }
+
+                  if (rowMax < activeMaxConcurrency)
+                  {
+                     activeMaxConcurrency = rowMax;
+                  }
+
+                  if (string.Equals(rowLeaseId, request.LeaseId, StringComparison.Ordinal))
+                  {
+                     duplicateLeaseId = true;
                   }
 
                   activeCount++;
                }
             }
 
-            var compatible = activeCount == 0
-               || (request.Mode == LeaseMode.Read && activeMode == LeaseMode.Read)
-               || (request.Mode == LeaseMode.Semaphore && activeMode == LeaseMode.Semaphore && activeCount < Math.Min(activeMaxConcurrency, effectiveMax));
+            var compatible = !duplicateLeaseId
+               && (activeCount == 0
+                  || (request.Mode == LeaseMode.Read && activeMode == LeaseMode.Read)
+                  || (request.Mode == LeaseMode.Semaphore && activeMode == LeaseMode.Semaphore && activeCount < activeMaxConcurrency));
 
             if (!compatible)
             {
@@ -189,11 +204,8 @@ public sealed class SqliteLeaseStore : ILeaseStore
          }
          catch (Exception ex) when (ex is not OperationCanceledException)
          {
-            if (!committed)
-            {
-               await tx.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
-            }
-
+            await TryRollbackLockedAsync(tx, committed).ConfigureAwait(false);
+            ResetConnectionIfClosedLocked();
             return new(LeaseError.StoreUnavailable($"SQLite lease acquire failed: {ex.Message}"));
          }
       }
@@ -281,18 +293,21 @@ public sealed class SqliteLeaseStore : ILeaseStore
          }
 
          var conn = await EnsureInitializedLockedAsync(forceCreateSchema: false, ct).ConfigureAwait(false);
+         var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
 
          await using var cmd = conn.CreateCommand();
          cmd.CommandText = Sql.ReleaseSql;
          AddResourceParams(cmd, resource);
          cmd.Parameters.AddWithValue("@leaseId", leaseId);
          cmd.Parameters.AddWithValue("@token", unchecked((long)fencingToken.Value));
+         cmd.Parameters.AddWithValue("@now", nowTicks);
 
          var affected = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
          return affected == 0 ? new(LeaseError.LeaseLost(resource)) : new();
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
+         ResetConnectionIfClosedLocked();
          return new(LeaseError.StoreUnavailable($"SQLite lease release failed: {ex.Message}"));
       }
       finally
@@ -437,11 +452,8 @@ public sealed class SqliteLeaseStore : ILeaseStore
          }
          catch (Exception ex) when (ex is not OperationCanceledException)
          {
-            if (!committed)
-            {
-               await tx.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
-            }
-
+            await TryRollbackLockedAsync(tx, committed).ConfigureAwait(false);
+            ResetConnectionIfClosedLocked();
             return new(LeaseError.StoreUnavailable($"SQLite lease upgrade failed: {ex.Message}"));
          }
       }
@@ -575,11 +587,8 @@ public sealed class SqliteLeaseStore : ILeaseStore
          }
          catch (Exception ex) when (ex is not OperationCanceledException)
          {
-            if (!committed)
-            {
-               await tx.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
-            }
-
+            await TryRollbackLockedAsync(tx, committed).ConfigureAwait(false);
+            ResetConnectionIfClosedLocked();
             return new(LeaseError.StoreUnavailable($"SQLite lease downgrade failed: {ex.Message}"));
          }
       }
@@ -610,10 +619,12 @@ public sealed class SqliteLeaseStore : ILeaseStore
          }
 
          var conn = await EnsureInitializedLockedAsync(forceCreateSchema: false, ct).ConfigureAwait(false);
+         var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
 
          await using var cmd = conn.CreateCommand();
          cmd.CommandText = string.IsNullOrEmpty(leaseId) ? Sql.ForceRevokeAllSql : Sql.ForceRevokeSingleSql;
          AddResourceParams(cmd, resource);
+         cmd.Parameters.AddWithValue("@now", nowTicks);
 
          if (!string.IsNullOrEmpty(leaseId))
          {
@@ -625,6 +636,7 @@ public sealed class SqliteLeaseStore : ILeaseStore
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
+         ResetConnectionIfClosedLocked();
          return new(LeaseError.StoreUnavailable($"SQLite force revoke failed: {ex.Message}"));
       }
       finally
@@ -660,6 +672,7 @@ public sealed class SqliteLeaseStore : ILeaseStore
          }
 
          var conn = await EnsureInitializedLockedAsync(forceCreateSchema: false, ct).ConfigureAwait(false);
+         var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
          var affected = new HashSet<LeaseResource>();
 
          await using var tx = conn.BeginTransaction(IsolationLevel.Serializable, deferred: false);
@@ -672,6 +685,7 @@ public sealed class SqliteLeaseStore : ILeaseStore
                cmd.Transaction = tx;
                cmd.CommandText = Sql.RevokeByOwnerSql;
                cmd.Parameters.AddWithValue("@ownerId", ownerId);
+               cmd.Parameters.AddWithValue("@now", nowTicks);
 
                await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
 
@@ -687,11 +701,8 @@ public sealed class SqliteLeaseStore : ILeaseStore
          }
          catch (Exception ex) when (ex is not OperationCanceledException)
          {
-            if (!committed)
-            {
-               await tx.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
-            }
-
+            await TryRollbackLockedAsync(tx, committed).ConfigureAwait(false);
+            ResetConnectionIfClosedLocked();
             return new(LeaseError.StoreUnavailable($"SQLite revoke by owner failed: {ex.Message}"));
          }
       }
@@ -915,15 +926,21 @@ public sealed class SqliteLeaseStore : ILeaseStore
       finally
       {
          _gate.Release();
-         _gate.Dispose();
       }
    }
 
    private async ValueTask<SqliteConnection> EnsureInitializedLockedAsync(bool forceCreateSchema, CancellationToken ct)
    {
-      if (_initialized && _connection is not null)
+      if (_initialized && _connection is { State: ConnectionState.Open })
       {
          return _connection;
+      }
+
+      if (_connection is not null)
+      {
+         await _connection.DisposeAsync().ConfigureAwait(false);
+         _connection = null;
+         _initialized = false;
       }
 
       var connection = new SqliteConnection(_options.ConnectionString);
@@ -932,14 +949,9 @@ public sealed class SqliteLeaseStore : ILeaseStore
       {
          await connection.OpenAsync(ct).ConfigureAwait(false);
 
-         var busyMs = Math.Max(0, _options.BusyTimeoutMilliseconds).ToString(CultureInfo.InvariantCulture);
-
          await using (var pragma = connection.CreateCommand())
          {
-            pragma.CommandText = _options.EnableWalMode
-               ? $"PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA busy_timeout = {busyMs};"
-               : $"PRAGMA temp_store = MEMORY; PRAGMA busy_timeout = {busyMs};";
-
+            pragma.CommandText = BuildPragmaSql();
             await pragma.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
          }
 
@@ -958,6 +970,43 @@ public sealed class SqliteLeaseStore : ILeaseStore
       {
          await connection.DisposeAsync().ConfigureAwait(false);
          throw;
+      }
+   }
+
+   internal string BuildPragmaSql()
+   {
+      var busyMs = Math.Max(0, _options.BusyTimeoutMilliseconds).ToString(CultureInfo.InvariantCulture);
+      var syncMode = _options.FullSynchronousWal ? "FULL" : "NORMAL";
+
+      return _options.EnableWalMode
+         ? $"PRAGMA journal_mode = WAL; PRAGMA synchronous = {syncMode}; PRAGMA temp_store = MEMORY; PRAGMA busy_timeout = {busyMs};"
+         : $"PRAGMA temp_store = MEMORY; PRAGMA busy_timeout = {busyMs};";
+   }
+
+   private void ResetConnectionIfClosedLocked()
+   {
+      if (_connection is not null && _connection.State != ConnectionState.Open)
+      {
+         _connection.Dispose();
+         _connection = null;
+         _initialized = false;
+      }
+   }
+
+   private static async ValueTask TryRollbackLockedAsync(SqliteTransaction tx, bool committed)
+   {
+      if (committed)
+      {
+         return;
+      }
+
+      try
+      {
+         await tx.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+      }
+      catch
+      {
+         // ignored
       }
    }
 

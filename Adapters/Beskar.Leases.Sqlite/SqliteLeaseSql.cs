@@ -52,7 +52,7 @@ public sealed class SqliteLeaseSql
          """;
 
       SelectActiveModesSql = $"""
-         SELECT mode, max_concurrency
+         SELECT mode, max_concurrency, lease_id
          FROM {HoldersTable}
          WHERE resource_kind = @kind AND resource_scope = @scope AND resource_key = @key;
          """;
@@ -108,22 +108,23 @@ public sealed class SqliteLeaseSql
             AND resource_scope = @scope
             AND resource_key = @key
             AND lease_id = @leaseId
-            AND fencing_token = @token;
+            AND fencing_token = @token
+            AND expires_at_ticks > @now;
          """;
 
       ForceRevokeAllSql = $"""
          DELETE FROM {HoldersTable}
-         WHERE resource_kind = @kind AND resource_scope = @scope AND resource_key = @key;
+         WHERE resource_kind = @kind AND resource_scope = @scope AND resource_key = @key AND expires_at_ticks > @now;
          """;
 
       ForceRevokeSingleSql = $"""
          DELETE FROM {HoldersTable}
-         WHERE resource_kind = @kind AND resource_scope = @scope AND resource_key = @key AND lease_id = @leaseId;
+         WHERE resource_kind = @kind AND resource_scope = @scope AND resource_key = @key AND lease_id = @leaseId AND expires_at_ticks > @now;
          """;
 
       RevokeByOwnerSql = $"""
          DELETE FROM {HoldersTable}
-         WHERE owner_id = @ownerId
+         WHERE owner_id = @ownerId AND expires_at_ticks > @now
          RETURNING resource_kind, resource_scope, resource_key;
          """;
 

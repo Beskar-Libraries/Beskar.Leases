@@ -142,5 +142,6 @@ finally
    }
    catch
    {
+      // ignored
    }
 }

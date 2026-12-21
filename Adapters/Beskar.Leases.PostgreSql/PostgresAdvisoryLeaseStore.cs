@@ -1,4 +1,6 @@
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Data;
 using Beskar.Leases.Contracts.Enums;
 using Beskar.Leases.Contracts.Interfaces;
 using Beskar.Leases.Contracts.Models;
@@ -11,16 +13,25 @@ namespace Beskar.Leases.PostgreSql;
 
 /// <summary>
 /// High-speed session-bound PostgreSQL advisory lock <see cref="ILeaseStore"/> using native
-/// <c>pg_try_advisory_lock</c> / <c>pg_try_advisory_lock_shared</c> with zero tables, in-place
-/// upgrade/downgrade, and automatic lock release by PostgreSQL if the holding node's connection drops.
+/// <c>pg_try_advisory_lock</c> / <c>pg_try_advisory_lock_shared</c>, cluster-wide monotonic
+/// fencing tokens backed by a PostgreSQL <c>SEQUENCE</c>, atomic in-place upgrade/downgrade,
+/// and automatic lock release by PostgreSQL if the holding node's connection drops.
 /// </summary>
 public sealed class PostgresAdvisoryLeaseStore : ILeaseStore
 {
    private readonly NpgsqlDataSource _dataSource;
    private readonly bool _ownsDataSource;
+
+   private readonly PostgreSqlLeaseStoreOptions _options;
    private readonly TimeProvider _timeProvider;
-   private readonly ConcurrentDictionary<string, PostgresAdvisoryHeldConnection> _held = [];
-   private ulong _localToken;
+   private readonly ConcurrentDictionary<string, PostgresAdvisoryHeldConnection> _held = new(StringComparer.Ordinal);
+   private readonly SemaphoreSlim _initGate = new(1, 1);
+
+   private readonly string _acquireExclusiveSql;
+   private readonly string _acquireSharedSql;
+   private readonly string _upgradeSql;
+   private readonly string _downgradeSql;
+   private volatile bool _sequenceInitialized;
    private int _disposed;
 
    /// <summary>Initializes a new <see cref="PostgresAdvisoryLeaseStore"/>.</summary>
@@ -28,14 +39,18 @@ public sealed class PostgresAdvisoryLeaseStore : ILeaseStore
    {
       ArgumentNullException.ThrowIfNull(options);
 
-      if (options.DataSource is not null)
+      var cloned = options.Clone();
+      PostgreSqlLeaseSql.ValidateIdentifier(cloned.SchemaName, nameof(options.SchemaName));
+      PostgreSqlLeaseSql.ValidateTablePrefix(cloned.TablePrefix, nameof(options.TablePrefix));
+
+      if (cloned.DataSource is not null)
       {
-         _dataSource = options.DataSource;
+         _dataSource = cloned.DataSource;
          _ownsDataSource = false;
       }
-      else if (!string.IsNullOrWhiteSpace(options.ConnectionString))
+      else if (!string.IsNullOrWhiteSpace(cloned.ConnectionString))
       {
-         _dataSource = NpgsqlDataSource.Create(options.ConnectionString);
+         _dataSource = NpgsqlDataSource.Create(cloned.ConnectionString);
          _ownsDataSource = true;
       }
       else
@@ -43,12 +58,118 @@ public sealed class PostgresAdvisoryLeaseStore : ILeaseStore
          throw new ArgumentException("Either DataSource or ConnectionString must be provided.", nameof(options));
       }
 
+      _options = cloned;
       _timeProvider = timeProvider ?? TimeProvider.System;
+      FenceSequence = $"\"{cloned.SchemaName}\".\"{cloned.TablePrefix}_adv_fence_seq\"";
+      CreateSequenceSql = $"CREATE SEQUENCE IF NOT EXISTS {FenceSequence} AS BIGINT MINVALUE 1 START WITH 1 INCREMENT BY 1;";
+
+      var seqLiteral = $"'{FenceSequence}'";
+      _acquireExclusiveSql = $"""
+         WITH {PostgreSqlLeaseSql.ServerClockCteSql}
+         SELECT CASE WHEN pg_try_advisory_lock(@key) THEN nextval({seqLiteral}) ELSE 0::BIGINT END AS token,
+                clk.now_ticks
+         FROM clk;
+         """;
+
+      _acquireSharedSql = $"""
+         WITH {PostgreSqlLeaseSql.ServerClockCteSql}
+         SELECT CASE WHEN pg_try_advisory_lock_shared(@key) THEN nextval({seqLiteral}) ELSE 0::BIGINT END AS token,
+                clk.now_ticks
+         FROM clk;
+         """;
+
+      _upgradeSql = $"""
+         WITH {PostgreSqlLeaseSql.ServerClockCteSql}
+         SELECT CASE WHEN pg_try_advisory_lock(@key)
+                     THEN CASE WHEN pg_advisory_unlock_shared(@key)
+                               THEN nextval({seqLiteral})
+                               ELSE -1::BIGINT
+                          END
+                     ELSE 0::BIGINT
+                END AS token,
+                clk.now_ticks
+         FROM clk;
+         """;
+
+      _downgradeSql = $"""
+         WITH {PostgreSqlLeaseSql.ServerClockCteSql}
+         SELECT CASE WHEN pg_try_advisory_lock_shared(@key)
+                     THEN CASE WHEN pg_advisory_unlock(@key)
+                               THEN nextval({seqLiteral})
+                               ELSE -1::BIGINT
+                          END
+                     ELSE 0::BIGINT
+                END AS token,
+                clk.now_ticks
+         FROM clk;
+         """;
    }
 
-   /// <summary>Computes the deterministic 64-bit signed PostgreSQL advisory lock key for <paramref name="resource"/>.</summary>
+   /// <summary>Gets the quoted PostgreSQL sequence identifier used for cluster-wide monotonic fencing tokens.</summary>
+   public string FenceSequence { get; }
+
+   /// <summary>Gets the DDL statement creating the cluster-wide monotonic fencing sequence.</summary>
+   public string CreateSequenceSql { get; }
+
+   /// <summary>Computes the collision-resistant, deterministic 64-bit signed PostgreSQL advisory lock key for <paramref name="resource"/>.</summary>
    public static long ComputeAdvisoryKey(LeaseResource resource)
-      => unchecked((long)resource.ComputeHash64());
+   {
+      Span<byte> digest = stackalloc byte[32];
+      resource.ComputeSha256(digest);
+      return BinaryPrimitives.ReadInt64LittleEndian(digest[..8]);
+   }
+
+   /// <summary>Creates the cluster-wide fencing sequence if it does not already exist.</summary>
+   public async ValueTask EnsureSequenceAsync(CancellationToken ct = default)
+   {
+      if (Volatile.Read(ref _disposed) != 0)
+      {
+         throw new ObjectDisposedException(nameof(PostgresAdvisoryLeaseStore));
+      }
+
+      if (_sequenceInitialized)
+      {
+         return;
+      }
+
+      await _initGate.WaitAsync(ct).ConfigureAwait(false);
+
+      try
+      {
+         if (Volatile.Read(ref _disposed) != 0)
+         {
+            throw new ObjectDisposedException(nameof(PostgresAdvisoryLeaseStore));
+         }
+
+         if (_sequenceInitialized)
+         {
+            return;
+         }
+
+         var (classId, objId) = PostgreSqlLeaseSql.ComputeSchemaLockKey(_options.SchemaName, _options.TablePrefix, "adv_seq");
+         await using var conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+         await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+         await using (var lockCmd = new NpgsqlCommand("SELECT pg_advisory_xact_lock(@lockClassId, @lockObjId);", conn, tx))
+         {
+            lockCmd.Parameters.AddWithValue("lockClassId", NpgsqlDbType.Integer, classId);
+            lockCmd.Parameters.AddWithValue("lockObjId", NpgsqlDbType.Integer, objId);
+            await lockCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+         }
+
+         await using (var ddlCmd = new NpgsqlCommand(CreateSequenceSql, conn, tx))
+         {
+            await ddlCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+         }
+
+         await tx.CommitAsync(ct).ConfigureAwait(false);
+         _sequenceInitialized = true;
+      }
+      finally
+      {
+         _initGate.Release();
+      }
+   }
 
    /// <inheritdoc />
    public async ValueTask<Result<LeaseGrant, LeaseError>> TryAcquireAsync(
@@ -79,30 +200,45 @@ public sealed class PostgresAdvisoryLeaseStore : ILeaseStore
          return new(validation.Error);
       }
 
-      var advisoryKey = ComputeAdvisoryKey(request.Resource);
-      var lockSql = request.Mode == LeaseMode.Read
-         ? "SELECT pg_try_advisory_lock_shared(@key);"
-         : "SELECT pg_try_advisory_lock(@key);";
+      if (_held.ContainsKey(request.LeaseId))
+      {
+         return new(LeaseError.AlreadyHeld(request.Resource));
+      }
 
+      var advisoryKey = ComputeAdvisoryKey(request.Resource);
+      var lockSql = request.Mode == LeaseMode.Read ? _acquireSharedSql : _acquireExclusiveSql;
       NpgsqlConnection? conn = null;
+      var handedOff = false;
 
       try
       {
+         await EnsureSequenceIfEnabledAsync(ct).ConfigureAwait(false);
+
          conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
          await using var cmd = new NpgsqlCommand(lockSql, conn);
          cmd.Parameters.AddWithValue("key", NpgsqlDbType.Bigint, advisoryKey);
+         AddNowParam(cmd.Parameters);
 
-         var acquired = (bool)(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) ?? false);
+         var rawToken = 0L;
+         var nowTicks = 0L;
 
-         if (!acquired)
+         await using (var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
          {
-            await conn.DisposeAsync().ConfigureAwait(false);
+            if (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+               rawToken = reader.GetInt64(0);
+               nowTicks = reader.GetInt64(1);
+            }
+         }
+
+         if (rawToken <= 0)
+         {
             return new(LeaseError.AlreadyHeld(request.Resource));
          }
 
-         var now = _timeProvider.GetUtcNow();
+         var now = new DateTimeOffset(nowTicks, TimeSpan.Zero);
          var expires = AddTimeSpanSaturating(now, request.Ttl);
-         var token = new FencingToken(Interlocked.Increment(ref _localToken));
+         var token = new FencingToken(unchecked((ulong)rawToken));
 
          var held = new PostgresAdvisoryHeldConnection
          {
@@ -118,7 +254,21 @@ public sealed class PostgresAdvisoryLeaseStore : ILeaseStore
             Metadata = request.Metadata
          };
 
-         _held[request.LeaseId] = held;
+         if (Volatile.Read(ref _disposed) != 0)
+         {
+            await UnlockAndDisposeSafeAsync(conn, request.Mode, advisoryKey).ConfigureAwait(false);
+            conn = null;
+            return new(LeaseError.StoreDisposed());
+         }
+
+         if (!_held.TryAdd(request.LeaseId, held))
+         {
+            await UnlockAndDisposeSafeAsync(conn, request.Mode, advisoryKey).ConfigureAwait(false);
+            conn = null;
+            return new(LeaseError.AlreadyHeld(request.Resource));
+         }
+
+         handedOff = true;
 
          return new(new LeaseGrant(
             request.Resource,
@@ -133,12 +283,14 @@ public sealed class PostgresAdvisoryLeaseStore : ILeaseStore
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
-         if (conn is not null)
+         return new(LeaseError.StoreUnavailable($"PostgreSQL advisory lock failed: {ex.Message}"));
+      }
+      finally
+      {
+         if (!handedOff && conn is not null)
          {
             await conn.DisposeAsync().ConfigureAwait(false);
          }
-
-         return new(LeaseError.StoreUnavailable($"PostgreSQL advisory lock failed: {ex.Message}"));
       }
    }
 
@@ -162,25 +314,51 @@ public sealed class PostgresAdvisoryLeaseStore : ILeaseStore
          return new(ttlValidation.Error);
       }
 
-      if (!_held.TryGetValue(leaseId, out var held) || held.FencingToken != fencingToken || held.Resource != resource)
+      if (!_held.TryGetValue(leaseId, out var held) || held.Resource != resource)
       {
          return new(LeaseError.LeaseLost(resource));
       }
+
+      await held.Gate.WaitAsync(ct).ConfigureAwait(false);
+      var connectionBroken = false;
 
       try
       {
-         await using var ping = new NpgsqlCommand("SELECT 1;", held.Connection);
-         await ping.ExecuteScalarAsync(ct).ConfigureAwait(false);
+         if (held.Released || held.FencingToken != fencingToken || held.Resource != resource)
+         {
+            return new(LeaseError.LeaseLost(resource));
+         }
 
-         var newExp = AddTimeSpanSaturating(_timeProvider.GetUtcNow(), ttl);
+         await using var ping = new NpgsqlCommand(
+            $"WITH {PostgreSqlLeaseSql.ServerClockCteSql} SELECT clk.now_ticks FROM clk;",
+            held.Connection);
+         AddNowParam(ping.Parameters);
+
+         var scalar = await ping.ExecuteScalarAsync(ct).ConfigureAwait(false);
+         var nowTicks = scalar is long ticks ? ticks : _timeProvider.GetUtcNow().UtcTicks;
+         var newExp = AddTimeSpanSaturating(new DateTimeOffset(nowTicks, TimeSpan.Zero), ttl);
          held.ExpiresAtUtc = newExp;
          return new(newExp);
       }
-      catch
+      catch (OperationCanceledException)
+      {
+         throw;
+      }
+      catch (Exception)
+      {
+         connectionBroken = true;
+      }
+      finally
+      {
+         held.Gate.Release();
+      }
+
+      if (connectionBroken)
       {
          await ReleaseAsync(resource, leaseId, fencingToken, CancellationToken.None).ConfigureAwait(false);
-         return new(LeaseError.LeaseLost(resource));
       }
+
+      return new(LeaseError.LeaseLost(resource));
    }
 
    /// <inheritdoc />
@@ -190,38 +368,32 @@ public sealed class PostgresAdvisoryLeaseStore : ILeaseStore
       FencingToken fencingToken,
       CancellationToken ct = default)
    {
-      if (!_held.TryRemove(leaseId, out var held))
+      if (!_held.TryGetValue(leaseId, out var held))
       {
          return Volatile.Read(ref _disposed) != 0
             ? new(LeaseError.StoreDisposed())
             : new(LeaseError.LeaseLost(resource));
       }
 
-      if (held.FencingToken != fencingToken || held.Resource != resource)
-      {
-         _held.TryAdd(leaseId, held);
-         return new(LeaseError.LeaseLost(resource));
-      }
+      await held.Gate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
 
       try
       {
-         var unlockSql = held.Mode == LeaseMode.Read
-            ? "SELECT pg_advisory_unlock_shared(@key);"
-            : "SELECT pg_advisory_unlock(@key);";
+         if (held.Released || held.FencingToken != fencingToken || held.Resource != resource)
+         {
+            return new(LeaseError.LeaseLost(resource));
+         }
 
-         await using var cmd = new NpgsqlCommand(unlockSql, held.Connection);
-         cmd.Parameters.AddWithValue("key", NpgsqlDbType.Bigint, held.AdvisoryKey);
-         await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
-      }
-      catch
-      {
+         held.Released = true;
+         _held.TryRemove(new KeyValuePair<string, PostgresAdvisoryHeldConnection>(leaseId, held));
+
+         await UnlockAndDisposeSafeAsync(held.Connection, held.Mode, held.AdvisoryKey).ConfigureAwait(false);
+         return new();
       }
       finally
       {
-         await held.Connection.DisposeAsync().ConfigureAwait(false);
+         held.Gate.Release();
       }
-
-      return new();
    }
 
    /// <inheritdoc />
@@ -244,33 +416,53 @@ public sealed class PostgresAdvisoryLeaseStore : ILeaseStore
          return new(ttlValidation.Error);
       }
 
-      if (!_held.TryGetValue(leaseId, out var held) || held.FencingToken != fencingToken || held.Resource != resource)
+      if (!_held.TryGetValue(leaseId, out var held) || held.Resource != resource)
       {
          return new(LeaseError.LeaseLost(resource));
       }
 
-      if (held.Mode != LeaseMode.Read)
-      {
-         return new(LeaseError.InvalidModeTransition("Only active Read leases can be upgraded to Exclusive."));
-      }
+      await held.Gate.WaitAsync(ct).ConfigureAwait(false);
 
       try
       {
-         await using var upgradeCmd = new NpgsqlCommand("SELECT pg_try_advisory_lock(@key);", held.Connection);
-         upgradeCmd.Parameters.AddWithValue("key", NpgsqlDbType.Bigint, held.AdvisoryKey);
-         var acquired = (bool)(await upgradeCmd.ExecuteScalarAsync(ct).ConfigureAwait(false) ?? false);
+         if (held.Released || held.FencingToken != fencingToken || held.Resource != resource)
+         {
+            return new(LeaseError.LeaseLost(resource));
+         }
 
-         if (!acquired)
+         if (held.Mode != LeaseMode.Read)
+         {
+            return new(LeaseError.InvalidModeTransition("Only active Read leases can be upgraded to Exclusive."));
+         }
+
+         await using var upgradeCmd = new NpgsqlCommand(_upgradeSql, held.Connection);
+         upgradeCmd.Parameters.AddWithValue("key", NpgsqlDbType.Bigint, held.AdvisoryKey);
+         AddNowParam(upgradeCmd.Parameters);
+
+         var rawToken = 0L;
+         var nowTicks = 0L;
+
+         await using (var reader = await upgradeCmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
+         {
+            if (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+               rawToken = reader.GetInt64(0);
+               nowTicks = reader.GetInt64(1);
+            }
+         }
+
+         if (rawToken == 0)
          {
             return new(LeaseError.UpgradeBlocked(resource));
          }
 
-         await using var dropSharedCmd = new NpgsqlCommand("SELECT pg_advisory_unlock_shared(@key);", held.Connection);
-         dropSharedCmd.Parameters.AddWithValue("key", NpgsqlDbType.Bigint, held.AdvisoryKey);
-         await dropSharedCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+         if (rawToken < 0)
+         {
+            return new(LeaseError.LeaseLost(resource));
+         }
 
-         var newToken = new FencingToken(Interlocked.Increment(ref _localToken));
-         var newExp = AddTimeSpanSaturating(_timeProvider.GetUtcNow(), ttl);
+         var newToken = new FencingToken(unchecked((ulong)rawToken));
+         var newExp = AddTimeSpanSaturating(new DateTimeOffset(nowTicks, TimeSpan.Zero), ttl);
          held.Mode = LeaseMode.Exclusive;
          held.FencingToken = newToken;
          held.ExpiresAtUtc = newExp;
@@ -280,6 +472,10 @@ public sealed class PostgresAdvisoryLeaseStore : ILeaseStore
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
          return new(LeaseError.StoreUnavailable($"PostgreSQL advisory upgrade failed: {ex.Message}"));
+      }
+      finally
+      {
+         held.Gate.Release();
       }
    }
 
@@ -303,33 +499,48 @@ public sealed class PostgresAdvisoryLeaseStore : ILeaseStore
          return new(ttlValidation.Error);
       }
 
-      if (!_held.TryGetValue(leaseId, out var held) || held.FencingToken != fencingToken || held.Resource != resource)
+      if (!_held.TryGetValue(leaseId, out var held) || held.Resource != resource)
       {
          return new(LeaseError.LeaseLost(resource));
       }
 
-      if (held.Mode != LeaseMode.Exclusive)
-      {
-         return new(LeaseError.InvalidModeTransition("Only active Exclusive leases can be downgraded to Read."));
-      }
+      await held.Gate.WaitAsync(ct).ConfigureAwait(false);
 
       try
       {
-         await using var sharedCmd = new NpgsqlCommand("SELECT pg_try_advisory_lock_shared(@key);", held.Connection);
-         sharedCmd.Parameters.AddWithValue("key", NpgsqlDbType.Bigint, held.AdvisoryKey);
-         var acquired = (bool)(await sharedCmd.ExecuteScalarAsync(ct).ConfigureAwait(false) ?? false);
-
-         if (!acquired)
+         if (held.Released || held.FencingToken != fencingToken || held.Resource != resource)
          {
             return new(LeaseError.LeaseLost(resource));
          }
 
-         await using var dropExclCmd = new NpgsqlCommand("SELECT pg_advisory_unlock(@key);", held.Connection);
-         dropExclCmd.Parameters.AddWithValue("key", NpgsqlDbType.Bigint, held.AdvisoryKey);
-         await dropExclCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+         if (held.Mode != LeaseMode.Exclusive)
+         {
+            return new(LeaseError.InvalidModeTransition("Only active Exclusive leases can be downgraded to Read."));
+         }
 
-         var newToken = new FencingToken(Interlocked.Increment(ref _localToken));
-         var newExp = AddTimeSpanSaturating(_timeProvider.GetUtcNow(), ttl);
+         await using var downgradeCmd = new NpgsqlCommand(_downgradeSql, held.Connection);
+         downgradeCmd.Parameters.AddWithValue("key", NpgsqlDbType.Bigint, held.AdvisoryKey);
+         AddNowParam(downgradeCmd.Parameters);
+
+         var rawToken = 0L;
+         var nowTicks = 0L;
+
+         await using (var reader = await downgradeCmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
+         {
+            if (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+               rawToken = reader.GetInt64(0);
+               nowTicks = reader.GetInt64(1);
+            }
+         }
+
+         if (rawToken <= 0)
+         {
+            return new(LeaseError.LeaseLost(resource));
+         }
+
+         var newToken = new FencingToken(unchecked((ulong)rawToken));
+         var newExp = AddTimeSpanSaturating(new DateTimeOffset(nowTicks, TimeSpan.Zero), ttl);
          held.Mode = LeaseMode.Read;
          held.FencingToken = newToken;
          held.ExpiresAtUtc = newExp;
@@ -339,6 +550,10 @@ public sealed class PostgresAdvisoryLeaseStore : ILeaseStore
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
          return new(LeaseError.StoreUnavailable($"PostgreSQL advisory downgrade failed: {ex.Message}"));
+      }
+      finally
+      {
+         held.Gate.Release();
       }
    }
 
@@ -512,6 +727,61 @@ public sealed class PostgresAdvisoryLeaseStore : ILeaseStore
       if (_ownsDataSource)
       {
          await _dataSource.DisposeAsync().ConfigureAwait(false);
+      }
+   }
+
+   private ValueTask EnsureSequenceIfEnabledAsync(CancellationToken ct)
+      => _options.AutoCreateSchema && !_sequenceInitialized ? EnsureSequenceAsync(ct) : ValueTask.CompletedTask;
+
+   private void AddNowParam(NpgsqlParameterCollection parameters)
+      => parameters.AddWithValue(
+         "now",
+         NpgsqlDbType.Bigint,
+         _options.UseClientClock ? _timeProvider.GetUtcNow().UtcTicks : DBNull.Value);
+
+   private static async ValueTask UnlockAndDisposeSafeAsync(NpgsqlConnection connection, LeaseMode mode, long advisoryKey)
+   {
+      var unlocked = false;
+
+      try
+      {
+         if (connection.State == ConnectionState.Open)
+         {
+            var unlockSql = mode == LeaseMode.Read
+               ? "SELECT pg_advisory_unlock_shared(@key);"
+               : "SELECT pg_advisory_unlock(@key);";
+
+            await using var cmd = new NpgsqlCommand(unlockSql, connection) { CommandTimeout = 5 };
+            cmd.Parameters.AddWithValue("key", NpgsqlDbType.Bigint, advisoryKey);
+            await cmd.ExecuteScalarAsync(CancellationToken.None).ConfigureAwait(false);
+            unlocked = true;
+         }
+      }
+      catch
+      {
+         // ignored
+      }
+
+      if (!unlocked && connection.State == ConnectionState.Open)
+      {
+         try
+         {
+            await using var terminate = new NpgsqlCommand("SELECT pg_terminate_backend(pg_backend_pid());", connection) { CommandTimeout = 5 };
+            await terminate.ExecuteScalarAsync(CancellationToken.None).ConfigureAwait(false);
+         }
+         catch
+         {
+            // ignored
+         }
+      }
+
+      try
+      {
+         await connection.DisposeAsync().ConfigureAwait(false);
+      }
+      catch
+      {
+         // ignored
       }
    }
 

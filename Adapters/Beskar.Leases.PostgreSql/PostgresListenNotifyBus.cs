@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Globalization;
 using Beskar.Leases.Contracts.Interfaces;
 using Beskar.Leases.Contracts.Primitives;
@@ -18,7 +17,8 @@ public sealed class PostgresListenNotifyBus : ILeaseNotificationBus
    private readonly bool _ownsDataSource;
    private readonly string _channelName;
    private readonly TimeProvider _timeProvider;
-   private readonly ConcurrentDictionary<ulong, PostgresListenWaiterEntry> _waiters = [];
+   private readonly Lock _waiterGate = new();
+   private readonly Dictionary<ulong, PostgresListenWaiterEntry> _waiters = [];
    private readonly SemaphoreSlim _startGate = new(1, 1);
    private readonly CancellationTokenSource _shutdownCts = new();
    private NpgsqlConnection? _listenConnection;
@@ -60,7 +60,16 @@ public sealed class PostgresListenNotifyBus : ILeaseNotificationBus
    public string ChannelName => _channelName;
 
    /// <summary>Gets the number of distinct resource waiter entries currently registered.</summary>
-   internal int PendingWaiterCount => _waiters.Count;
+   internal int PendingWaiterCount
+   {
+      get
+      {
+         lock (_waiterGate)
+         {
+            return _waiters.Count;
+         }
+      }
+   }
 
    /// <summary>Opens the dedicated listener connection and subscribes with <c>LISTEN</c>.</summary>
    public async ValueTask StartAsync(CancellationToken ct = default)
@@ -90,7 +99,14 @@ public sealed class PostgresListenNotifyBus : ILeaseNotificationBus
                await listenCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
 
-            _listenConnection = conn;
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+               conn.Notification -= OnNotification;
+               await conn.DisposeAsync().ConfigureAwait(false);
+               return;
+            }
+
+            Volatile.Write(ref _listenConnection, conn);
             _listenLoopTask = Task.Run(() => RunListenLoopAsync(conn, _shutdownCts.Token), CancellationToken.None);
             _started = true;
          }
@@ -126,6 +142,7 @@ public sealed class PostgresListenNotifyBus : ILeaseNotificationBus
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
+         // ignored
       }
    }
 
@@ -153,13 +170,27 @@ public sealed class PostgresListenNotifyBus : ILeaseNotificationBus
       }
 
       var hash = resource.ComputeHash64();
-      var entry = _waiters.GetOrAdd(hash, static _ => new PostgresListenWaiterEntry());
-      Interlocked.Increment(ref entry.ActiveWaiters);
+      PostgresListenWaiterEntry entry;
+
+      lock (_waiterGate)
+      {
+         if (Volatile.Read(ref _disposed) != 0)
+         {
+            return false;
+         }
+
+         if (!_waiters.TryGetValue(hash, out entry!))
+         {
+            entry = new PostgresListenWaiterEntry();
+            _waiters[hash] = entry;
+         }
+
+         entry.ActiveWaiters++;
+      }
 
       try
       {
-         await entry.Signal.Task.WaitAsync(timeout, _timeProvider, ct).ConfigureAwait(false);
-         return true;
+         return await entry.Signal.Task.WaitAsync(timeout, _timeProvider, ct).ConfigureAwait(false);
       }
       catch (TimeoutException)
       {
@@ -167,9 +198,16 @@ public sealed class PostgresListenNotifyBus : ILeaseNotificationBus
       }
       finally
       {
-         if (Interlocked.Decrement(ref entry.ActiveWaiters) == 0)
+         lock (_waiterGate)
          {
-            _waiters.TryRemove(new KeyValuePair<ulong, PostgresListenWaiterEntry>(hash, entry));
+            entry.ActiveWaiters--;
+
+            if (entry.ActiveWaiters == 0
+               && _waiters.TryGetValue(hash, out var current)
+               && ReferenceEquals(current, entry))
+            {
+               _waiters.Remove(hash);
+            }
          }
       }
    }
@@ -184,19 +222,46 @@ public sealed class PostgresListenNotifyBus : ILeaseNotificationBus
 
       await _shutdownCts.CancelAsync().ConfigureAwait(false);
 
-      foreach (var pair in _waiters)
+      List<PostgresListenWaiterEntry>? pending = null;
+
+      lock (_waiterGate)
       {
-         if (_waiters.TryRemove(pair.Key, out var entry))
+         if (_waiters.Count > 0)
          {
-            entry.Signal.TrySetCanceled();
+            pending = [.. _waiters.Values];
+            _waiters.Clear();
          }
       }
 
-      if (_listenLoopTask is not null)
+      if (pending is not null)
+      {
+         for (var i = 0; i < pending.Count; i++)
+         {
+            pending[i].Signal.TrySetResult(false);
+         }
+      }
+
+      Task? loopTask;
+      NpgsqlConnection? listenConn;
+
+      await _startGate.WaitAsync().ConfigureAwait(false);
+
+      try
+      {
+         loopTask = _listenLoopTask;
+         _listenLoopTask = null;
+         _started = false;
+      }
+      finally
+      {
+         _startGate.Release();
+      }
+
+      if (loopTask is not null)
       {
          try
          {
-            await _listenLoopTask.ConfigureAwait(false);
+            await loopTask.ConfigureAwait(false);
          }
          catch
          {
@@ -204,11 +269,20 @@ public sealed class PostgresListenNotifyBus : ILeaseNotificationBus
          }
       }
 
-      if (_listenConnection is not null)
+      listenConn = Interlocked.Exchange(ref _listenConnection, null);
+
+      if (listenConn is not null)
       {
-         _listenConnection.Notification -= OnNotification;
-         await _listenConnection.DisposeAsync().ConfigureAwait(false);
-         _listenConnection = null;
+         listenConn.Notification -= OnNotification;
+
+         try
+         {
+            await listenConn.DisposeAsync().ConfigureAwait(false);
+         }
+         catch
+         {
+            // ignored
+         }
       }
 
       if (_ownsDataSource)
@@ -217,7 +291,6 @@ public sealed class PostgresListenNotifyBus : ILeaseNotificationBus
       }
 
       _shutdownCts.Dispose();
-      _startGate.Dispose();
    }
 
    private void OnNotification(object sender, NpgsqlNotificationEventArgs e)
@@ -227,19 +300,35 @@ public sealed class PostgresListenNotifyBus : ILeaseNotificationBus
          return;
       }
 
-      if (ulong.TryParse(e.Payload, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var hash)
-         && _waiters.TryRemove(hash, out var entry))
+      if (ulong.TryParse(e.Payload, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var hash))
       {
-         entry.Signal.TrySetResult(true);
+         PostgresListenWaiterEntry? entry;
+
+         lock (_waiterGate)
+         {
+            _waiters.Remove(hash, out entry);
+         }
+
+         entry?.Signal.TrySetResult(true);
       }
    }
 
    private async Task RunListenLoopAsync(NpgsqlConnection initialConnection, CancellationToken ct)
    {
-      var current = initialConnection;
+      NpgsqlConnection? current = initialConnection;
 
       while (!ct.IsCancellationRequested)
       {
+         if (current is null)
+         {
+            current = await TryReconnectAsync(ct).ConfigureAwait(false);
+
+            if (current is null)
+            {
+               return;
+            }
+         }
+
          try
          {
             await current.WaitAsync(ct).ConfigureAwait(false);
@@ -250,6 +339,7 @@ public sealed class PostgresListenNotifyBus : ILeaseNotificationBus
          }
          catch
          {
+            Interlocked.CompareExchange(ref _listenConnection, null, current);
             current.Notification -= OnNotification;
 
             try
@@ -261,31 +351,74 @@ public sealed class PostgresListenNotifyBus : ILeaseNotificationBus
                // ignored
             }
 
+            current = null;
+         }
+      }
+   }
+
+   private async Task<NpgsqlConnection?> TryReconnectAsync(CancellationToken ct)
+   {
+      while (!ct.IsCancellationRequested)
+      {
+         NpgsqlConnection? reconnected = null;
+
+         try
+         {
+            await Task.Delay(TimeSpan.FromMilliseconds(250), _timeProvider, ct).ConfigureAwait(false);
+            reconnected = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+            reconnected.Notification += OnNotification;
+
+            await using (var listenCmd = new NpgsqlCommand($"LISTEN \"{_channelName}\";", reconnected))
+            {
+               await listenCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
             if (ct.IsCancellationRequested)
             {
-               return;
+               reconnected.Notification -= OnNotification;
+               await reconnected.DisposeAsync().ConfigureAwait(false);
+               return null;
             }
 
-            try
+            Volatile.Write(ref _listenConnection, reconnected);
+            return reconnected;
+         }
+         catch (OperationCanceledException) when (ct.IsCancellationRequested)
+         {
+            if (reconnected is not null)
             {
-               await Task.Delay(TimeSpan.FromMilliseconds(250), _timeProvider, ct).ConfigureAwait(false);
-               current = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
-               current.Notification += OnNotification;
+               reconnected.Notification -= OnNotification;
 
-               await using var listenCmd = new NpgsqlCommand($"LISTEN \"{_channelName}\";", current);
-               await listenCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+               try
+               {
+                  await reconnected.DisposeAsync().ConfigureAwait(false);
+               }
+               catch
+               {
+                  // ignored
+               }
+            }
 
-               _listenConnection = current;
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            return null;
+         }
+         catch
+         {
+            if (reconnected is not null)
             {
-               return;
-            }
-            catch
-            {
-               // ignored
+               reconnected.Notification -= OnNotification;
+
+               try
+               {
+                  await reconnected.DisposeAsync().ConfigureAwait(false);
+               }
+               catch
+               {
+                  // ignored
+               }
             }
          }
       }
+
+      return null;
    }
 }

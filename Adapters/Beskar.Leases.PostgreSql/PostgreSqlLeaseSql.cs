@@ -1,3 +1,8 @@
+using System.Buffers.Binary;
+using System.Security.Cryptography;
+using System.Text;
+using Beskar.Leases.Contracts.Primitives;
+
 namespace Beskar.Leases.PostgreSql;
 
 /// <summary>
@@ -6,11 +11,25 @@ namespace Beskar.Leases.PostgreSql;
 /// </summary>
 public sealed class PostgreSqlLeaseSql
 {
+   private const int MaxTablePrefixLength = 44;
+
+   internal const string ServerClockCteSql = """
+      clk AS MATERIALIZED (
+         SELECT COALESCE(
+            @now,
+            621355968000000000::BIGINT
+            + FLOOR(EXTRACT(EPOCH FROM DATE_TRUNC('second', ts)))::BIGINT * 10000000::BIGINT
+            + (TRUNC(EXTRACT(MICROSECONDS FROM ts))::BIGINT % 1000000) * 10::BIGINT
+         ) AS now_ticks
+         FROM (SELECT clock_timestamp() AS ts) s
+      )
+      """;
+
    /// <summary>Initializes a new <see cref="PostgreSqlLeaseSql"/>.</summary>
    public PostgreSqlLeaseSql(string schemaName = "public", string tablePrefix = "beskar_leases", bool useUnloggedTables = false)
    {
       ValidateIdentifier(schemaName, nameof(schemaName));
-      ValidateIdentifier(tablePrefix, nameof(tablePrefix));
+      ValidateTablePrefix(tablePrefix, nameof(tablePrefix));
 
       SchemaName = schemaName;
       TablePrefix = tablePrefix;
@@ -18,12 +37,12 @@ public sealed class PostgreSqlLeaseSql
       FencesTable = $"\"{schemaName}\".\"{tablePrefix}_fences\"";
       HoldersTable = $"\"{schemaName}\".\"{tablePrefix}_holders\"";
 
-      var unlogged = useUnloggedTables ? "UNLOGGED " : string.Empty;
+      var unloggedHolders = useUnloggedTables ? "UNLOGGED " : string.Empty;
       var expIndex = $"\"ix_{tablePrefix}_holders_expires\"";
       var ownerIndex = $"\"ix_{tablePrefix}_holders_owner\"";
 
       CreateSchemaSql = $"""
-         CREATE {unlogged}TABLE IF NOT EXISTS {FencesTable} (
+         CREATE TABLE IF NOT EXISTS {FencesTable} (
             resource_kind SMALLINT NOT NULL,
             resource_scope TEXT NOT NULL,
             resource_key TEXT NOT NULL,
@@ -31,7 +50,7 @@ public sealed class PostgreSqlLeaseSql
             PRIMARY KEY (resource_kind, resource_scope, resource_key)
          );
 
-         CREATE {unlogged}TABLE IF NOT EXISTS {HoldersTable} (
+         CREATE {unloggedHolders}TABLE IF NOT EXISTS {HoldersTable} (
             resource_kind SMALLINT NOT NULL,
             resource_scope TEXT NOT NULL,
             resource_key TEXT NOT NULL,
@@ -50,30 +69,44 @@ public sealed class PostgreSqlLeaseSql
          CREATE INDEX IF NOT EXISTS {ownerIndex} ON {HoldersTable} (owner_id);
          """;
 
-      AdvisoryXactLockSql = "SELECT pg_advisory_xact_lock(@lockKey);";
+      AdvisoryXactLockSql = "SELECT pg_advisory_xact_lock(@lockClassId, @lockObjId);";
 
       TryAcquireAtomicSql = $"""
-         WITH pruned AS (
-            DELETE FROM {HoldersTable}
-            WHERE resource_kind = @kind AND resource_scope = @scope AND resource_key = @key AND expires_at_ticks <= @now
+         WITH {ServerClockCteSql},
+         bounds AS (
+            SELECT now_ticks,
+                   CASE WHEN @ttlTicks >= 3155378975999999999::BIGINT - now_ticks
+                        THEN 3155378975999999999::BIGINT
+                        ELSE now_ticks + @ttlTicks
+                   END AS expires_ticks
+            FROM clk
+         ),
+         pruned AS (
+            DELETE FROM {HoldersTable} h
+            USING bounds b
+            WHERE h.resource_kind = @kind AND h.resource_scope = @scope AND h.resource_key = @key
+              AND h.expires_at_ticks <= b.now_ticks
          ),
          live AS (
-            SELECT mode, max_concurrency
-            FROM {HoldersTable}
-            WHERE resource_kind = @kind AND resource_scope = @scope AND resource_key = @key
-              AND expires_at_ticks > @now
+            SELECT h.lease_id, h.mode, h.max_concurrency
+            FROM {HoldersTable} h
+            CROSS JOIN bounds b
+            WHERE h.resource_kind = @kind AND h.resource_scope = @scope AND h.resource_key = @key
+              AND h.expires_at_ticks > b.now_ticks
          ),
          summary AS (
             SELECT COUNT(*)::INT AS active_count,
                    COALESCE(MIN(mode), 0)::SMALLINT AS active_mode,
-                   COALESCE(MIN(max_concurrency), @maxConc)::INT AS active_max
+                   COALESCE(MIN(max_concurrency), @maxConc)::INT AS active_max,
+                   COALESCE(BOOL_OR(lease_id = @leaseId), FALSE) AS duplicate_lease_id
             FROM live
          ),
          decision AS (
             SELECT active_count,
-                   (active_count = 0
-                    OR (@mode = 2 AND active_mode = 2)
-                    OR (@mode = 3 AND active_mode = 3 AND active_count < LEAST(active_max, @maxConc))) AS granted
+                   (NOT duplicate_lease_id
+                    AND (active_count = 0
+                         OR (@mode = 2 AND active_mode = 2)
+                         OR (@mode = 3 AND active_mode = 3 AND active_count < LEAST(active_max, @maxConc)))) AS granted
             FROM summary
          ),
          fence AS (
@@ -86,26 +119,42 @@ public sealed class PostgreSqlLeaseSql
          ins AS (
             INSERT INTO {HoldersTable}
                (resource_kind, resource_scope, resource_key, lease_id, owner_id, mode, fencing_token, acquired_at_ticks, expires_at_ticks, max_concurrency, metadata)
-            SELECT @kind, @scope, @key, @leaseId, @ownerId, @mode, f.last_fencing_token, @acquired, @expires, @maxConc, @meta
+            SELECT @kind, @scope, @key, @leaseId, @ownerId, @mode, f.last_fencing_token, b.now_ticks, b.expires_ticks, @maxConc, @meta
             FROM fence f
+            CROSS JOIN bounds b
             RETURNING fencing_token
          )
          SELECT d.granted,
                 COALESCE((SELECT fencing_token FROM ins), 0::BIGINT) AS fencing_token,
-                CASE WHEN d.granted THEN d.active_count + 1 ELSE d.active_count END AS active_holders
-         FROM decision d;
+                CASE WHEN d.granted THEN d.active_count + 1 ELSE d.active_count END AS active_holders,
+                b.now_ticks AS acquired_at_ticks,
+                b.expires_ticks AS expires_at_ticks
+         FROM decision d
+         CROSS JOIN bounds b;
          """;
 
       UpgradeAtomicSql = $"""
-         WITH pruned AS (
-            DELETE FROM {HoldersTable}
-            WHERE resource_kind = @kind AND resource_scope = @scope AND resource_key = @key AND expires_at_ticks <= @now
+         WITH {ServerClockCteSql},
+         bounds AS (
+            SELECT now_ticks,
+                   CASE WHEN @ttlTicks >= 3155378975999999999::BIGINT - now_ticks
+                        THEN 3155378975999999999::BIGINT
+                        ELSE now_ticks + @ttlTicks
+                   END AS expires_ticks
+            FROM clk
+         ),
+         pruned AS (
+            DELETE FROM {HoldersTable} h
+            USING bounds b
+            WHERE h.resource_kind = @kind AND h.resource_scope = @scope AND h.resource_key = @key
+              AND h.expires_at_ticks <= b.now_ticks
          ),
          live AS (
-            SELECT lease_id, owner_id, mode, fencing_token, acquired_at_ticks
-            FROM {HoldersTable}
-            WHERE resource_kind = @kind AND resource_scope = @scope AND resource_key = @key
-              AND expires_at_ticks > @now
+            SELECT h.lease_id, h.owner_id, h.mode, h.fencing_token, h.acquired_at_ticks
+            FROM {HoldersTable} h
+            CROSS JOIN bounds b
+            WHERE h.resource_kind = @kind AND h.resource_scope = @scope AND h.resource_key = @key
+              AND h.expires_at_ticks > b.now_ticks
          ),
          target AS (
             SELECT owner_id, mode, acquired_at_ticks
@@ -131,34 +180,49 @@ public sealed class PostgreSqlLeaseSql
             RETURNING last_fencing_token
          ),
          upd AS (
-            UPDATE {HoldersTable}
+            UPDATE {HoldersTable} h
             SET mode = 1,
                 fencing_token = (SELECT last_fencing_token FROM fence),
-                expires_at_ticks = @newExpires,
+                expires_at_ticks = b.expires_ticks,
                 max_concurrency = 1
-            WHERE resource_kind = @kind AND resource_scope = @scope AND resource_key = @key
-              AND lease_id = @leaseId AND fencing_token = @token
+            FROM bounds b
+            WHERE h.resource_kind = @kind AND h.resource_scope = @scope AND h.resource_key = @key
+              AND h.lease_id = @leaseId AND h.fencing_token = @token
               AND EXISTS (SELECT 1 FROM fence)
-            RETURNING fencing_token
+            RETURNING h.fencing_token
          )
          SELECT e.status,
                 e.owner_id,
                 e.acquired_at_ticks,
-                COALESCE((SELECT fencing_token FROM upd), 0::BIGINT) AS new_token
-         FROM eval e;
+                COALESCE((SELECT fencing_token FROM upd), 0::BIGINT) AS new_token,
+                b.expires_ticks AS expires_at_ticks
+         FROM eval e
+         CROSS JOIN bounds b;
          """;
 
       DowngradeAtomicSql = $"""
-         WITH pruned AS (
-            DELETE FROM {HoldersTable}
-            WHERE resource_kind = @kind AND resource_scope = @scope AND resource_key = @key AND expires_at_ticks <= @now
+         WITH {ServerClockCteSql},
+         bounds AS (
+            SELECT now_ticks,
+                   CASE WHEN @ttlTicks >= 3155378975999999999::BIGINT - now_ticks
+                        THEN 3155378975999999999::BIGINT
+                        ELSE now_ticks + @ttlTicks
+                   END AS expires_ticks
+            FROM clk
+         ),
+         pruned AS (
+            DELETE FROM {HoldersTable} h
+            USING bounds b
+            WHERE h.resource_kind = @kind AND h.resource_scope = @scope AND h.resource_key = @key
+              AND h.expires_at_ticks <= b.now_ticks
          ),
          target AS (
-            SELECT owner_id, mode, acquired_at_ticks
-            FROM {HoldersTable}
-            WHERE resource_kind = @kind AND resource_scope = @scope AND resource_key = @key
-              AND lease_id = @leaseId AND fencing_token = @token
-              AND expires_at_ticks > @now
+            SELECT h.owner_id, h.mode, h.acquired_at_ticks
+            FROM {HoldersTable} h
+            CROSS JOIN bounds b
+            WHERE h.resource_kind = @kind AND h.resource_scope = @scope AND h.resource_key = @key
+              AND h.lease_id = @leaseId AND h.fencing_token = @token
+              AND h.expires_at_ticks > b.now_ticks
          ),
          eval AS (
             SELECT
@@ -178,79 +242,116 @@ public sealed class PostgreSqlLeaseSql
             RETURNING last_fencing_token
          ),
          upd AS (
-            UPDATE {HoldersTable}
+            UPDATE {HoldersTable} h
             SET mode = 2,
                 fencing_token = (SELECT last_fencing_token FROM fence),
-                expires_at_ticks = @newExpires,
+                expires_at_ticks = b.expires_ticks,
                 max_concurrency = 1
-            WHERE resource_kind = @kind AND resource_scope = @scope AND resource_key = @key
-              AND lease_id = @leaseId AND fencing_token = @token
+            FROM bounds b
+            WHERE h.resource_kind = @kind AND h.resource_scope = @scope AND h.resource_key = @key
+              AND h.lease_id = @leaseId AND h.fencing_token = @token
               AND EXISTS (SELECT 1 FROM fence)
-            RETURNING fencing_token
+            RETURNING h.fencing_token
          )
          SELECT e.status,
                 e.owner_id,
                 e.acquired_at_ticks,
-                COALESCE((SELECT fencing_token FROM upd), 0::BIGINT) AS new_token
-         FROM eval e;
+                COALESCE((SELECT fencing_token FROM upd), 0::BIGINT) AS new_token,
+                b.expires_ticks AS expires_at_ticks
+         FROM eval e
+         CROSS JOIN bounds b;
          """;
 
       RenewSql = $"""
-         UPDATE {HoldersTable}
-         SET expires_at_ticks = @newExpires
-         WHERE resource_kind = @kind
-            AND resource_scope = @scope
-            AND resource_key = @key
-            AND lease_id = @leaseId
-            AND fencing_token = @token
-            AND expires_at_ticks > @now;
+         WITH {ServerClockCteSql}
+         UPDATE {HoldersTable} h
+         SET expires_at_ticks = CASE WHEN @ttlTicks >= 3155378975999999999::BIGINT - clk.now_ticks
+                                     THEN 3155378975999999999::BIGINT
+                                     ELSE clk.now_ticks + @ttlTicks
+                                END
+         FROM clk
+         WHERE h.resource_kind = @kind
+            AND h.resource_scope = @scope
+            AND h.resource_key = @key
+            AND h.lease_id = @leaseId
+            AND h.fencing_token = @token
+            AND h.expires_at_ticks > clk.now_ticks
+         RETURNING h.expires_at_ticks;
          """;
 
       ReleaseSql = $"""
-         DELETE FROM {HoldersTable}
-         WHERE resource_kind = @kind
-            AND resource_scope = @scope
-            AND resource_key = @key
-            AND lease_id = @leaseId
-            AND fencing_token = @token;
+         WITH {ServerClockCteSql}
+         DELETE FROM {HoldersTable} h
+         USING clk
+         WHERE h.resource_kind = @kind
+            AND h.resource_scope = @scope
+            AND h.resource_key = @key
+            AND h.lease_id = @leaseId
+            AND h.fencing_token = @token
+            AND h.expires_at_ticks > clk.now_ticks;
          """;
 
       ForceRevokeAllSql = $"""
-         DELETE FROM {HoldersTable}
-         WHERE resource_kind = @kind AND resource_scope = @scope AND resource_key = @key;
+         WITH {ServerClockCteSql}
+         DELETE FROM {HoldersTable} h
+         USING clk
+         WHERE h.resource_kind = @kind
+            AND h.resource_scope = @scope
+            AND h.resource_key = @key
+            AND h.expires_at_ticks > clk.now_ticks;
          """;
 
       ForceRevokeSingleSql = $"""
-         DELETE FROM {HoldersTable}
-         WHERE resource_kind = @kind AND resource_scope = @scope AND resource_key = @key AND lease_id = @leaseId;
+         WITH {ServerClockCteSql}
+         DELETE FROM {HoldersTable} h
+         USING clk
+         WHERE h.resource_kind = @kind
+            AND h.resource_scope = @scope
+            AND h.resource_key = @key
+            AND h.lease_id = @leaseId
+            AND h.expires_at_ticks > clk.now_ticks;
          """;
 
       RevokeByOwnerSql = $"""
-         DELETE FROM {HoldersTable}
-         WHERE owner_id = @ownerId
-         RETURNING resource_kind, resource_scope, resource_key;
+         WITH {ServerClockCteSql}
+         DELETE FROM {HoldersTable} h
+         USING clk
+         WHERE h.owner_id = @ownerId
+            AND h.expires_at_ticks > clk.now_ticks
+         RETURNING h.resource_kind, h.resource_scope, h.resource_key;
          """;
 
       InspectSql = $"""
-         SELECT resource_kind, resource_scope, resource_key, lease_id, owner_id, mode, fencing_token, acquired_at_ticks, expires_at_ticks, max_concurrency, metadata
-         FROM {HoldersTable}
-         WHERE resource_kind = @kind AND resource_scope = @scope AND resource_key = @key AND expires_at_ticks > @now;
+         WITH {ServerClockCteSql}
+         SELECT h.resource_kind, h.resource_scope, h.resource_key, h.lease_id, h.owner_id, h.mode, h.fencing_token, h.acquired_at_ticks, h.expires_at_ticks, h.max_concurrency, h.metadata
+         FROM {HoldersTable} h
+         CROSS JOIN clk
+         WHERE h.resource_kind = @kind AND h.resource_scope = @scope AND h.resource_key = @key AND h.expires_at_ticks > clk.now_ticks;
          """;
 
       ListActiveSql = $"""
-         SELECT resource_kind, resource_scope, resource_key, lease_id, owner_id, mode, fencing_token, acquired_at_ticks, expires_at_ticks, max_concurrency, metadata
-         FROM {HoldersTable}
-         WHERE expires_at_ticks > @now
-            AND (@kind IS NULL OR resource_kind = @kind);
+         WITH {ServerClockCteSql}
+         SELECT h.resource_kind, h.resource_scope, h.resource_key, h.lease_id, h.owner_id, h.mode, h.fencing_token, h.acquired_at_ticks, h.expires_at_ticks, h.max_concurrency, h.metadata
+         FROM {HoldersTable} h
+         CROSS JOIN clk
+         WHERE h.expires_at_ticks > clk.now_ticks
+            AND (@kind IS NULL OR h.resource_kind = @kind);
          """;
 
       ListByOwnerSql = $"""
-         SELECT resource_kind, resource_scope, resource_key, lease_id, owner_id, mode, fencing_token, acquired_at_ticks, expires_at_ticks, max_concurrency, metadata
-         FROM {HoldersTable}
-         WHERE owner_id = @ownerId AND expires_at_ticks > @now;
+         WITH {ServerClockCteSql}
+         SELECT h.resource_kind, h.resource_scope, h.resource_key, h.lease_id, h.owner_id, h.mode, h.fencing_token, h.acquired_at_ticks, h.expires_at_ticks, h.max_concurrency, h.metadata
+         FROM {HoldersTable} h
+         CROSS JOIN clk
+         WHERE h.owner_id = @ownerId AND h.expires_at_ticks > clk.now_ticks;
          """;
 
-      PurgeExpiredSql = $"DELETE FROM {HoldersTable} WHERE expires_at_ticks <= @now;";
+      PurgeExpiredSql = $"""
+         WITH {ServerClockCteSql}
+         DELETE FROM {HoldersTable} h
+         USING clk
+         WHERE h.expires_at_ticks <= clk.now_ticks;
+         """;
    }
 
    /// <summary>Gets the validated PostgreSQL schema name.</summary>
@@ -259,7 +360,7 @@ public sealed class PostgreSqlLeaseSql
    /// <summary>Gets the validated table prefix.</summary>
    public string TablePrefix { get; }
 
-   /// <summary>Gets a value indicating whether tables are created as <c>UNLOGGED</c>.</summary>
+   /// <summary>Gets a value indicating whether the active-holders table is created as <c>UNLOGGED</c>.</summary>
    public bool UseUnloggedTables { get; }
 
    /// <summary>Gets the quoted fencing-watermark table identifier.</summary>
@@ -271,7 +372,7 @@ public sealed class PostgreSqlLeaseSql
    /// <summary>Gets the schema creation DDL statement.</summary>
    public string CreateSchemaSql { get; }
 
-   /// <summary>Gets the transaction-scoped advisory serialization lock statement.</summary>
+   /// <summary>Gets the transaction-scoped two-integer advisory serialization lock statement.</summary>
    public string AdvisoryXactLockSql { get; }
 
    /// <summary>Gets the single-roundtrip atomic CTE acquisition statement.</summary>
@@ -310,6 +411,46 @@ public sealed class PostgreSqlLeaseSql
    /// <summary>Gets the global expired-entry purge statement.</summary>
    public string PurgeExpiredSql { get; }
 
+   internal static (int ClassId, int ObjId) ComputeTransactionLockKey(
+      string schemaName,
+      string tablePrefix,
+      LeaseResource resource)
+   {
+      Span<byte> resourceHash = stackalloc byte[32];
+      resource.ComputeSha256(resourceHash);
+
+      Span<byte> combined = stackalloc byte[160];
+      var prefixBytes = Encoding.UTF8.GetBytes($"bsklse:pg:tx:{schemaName}:{tablePrefix}:");
+      var totalLen = prefixBytes.Length + 32;
+      Span<byte> buffer = totalLen <= combined.Length ? combined[..totalLen] : new byte[totalLen];
+      prefixBytes.CopyTo(buffer);
+      resourceHash.CopyTo(buffer[prefixBytes.Length..]);
+
+      Span<byte> digest = stackalloc byte[32];
+      SHA256.HashData(buffer, digest);
+
+      return (BinaryPrimitives.ReadInt32LittleEndian(digest[..4]), BinaryPrimitives.ReadInt32LittleEndian(digest.Slice(4, 4)));
+   }
+
+   internal static (int ClassId, int ObjId) ComputeSchemaLockKey(string schemaName, string tablePrefix, string purpose)
+   {
+      var input = Encoding.UTF8.GetBytes($"bsklse:pg:{purpose}:{schemaName}:{tablePrefix}");
+      Span<byte> digest = stackalloc byte[32];
+      SHA256.HashData(input, digest);
+
+      return (BinaryPrimitives.ReadInt32LittleEndian(digest[..4]), BinaryPrimitives.ReadInt32LittleEndian(digest.Slice(4, 4)));
+   }
+
+   internal static void ValidateTablePrefix(string identifier, string paramName)
+   {
+      if (string.IsNullOrWhiteSpace(identifier) || identifier.Length > MaxTablePrefixLength)
+      {
+         throw new ArgumentException($"PostgreSQL table prefix must be 1 to {MaxTablePrefixLength} characters so generated index names fit within 63 bytes.", paramName);
+      }
+
+      ValidateIdentifierCharacters(identifier, paramName);
+   }
+
    internal static void ValidateIdentifier(string identifier, string paramName)
    {
       if (string.IsNullOrWhiteSpace(identifier) || identifier.Length > 48)
@@ -317,6 +458,11 @@ public sealed class PostgreSqlLeaseSql
          throw new ArgumentException("PostgreSQL identifier must be 1 to 48 characters.", paramName);
       }
 
+      ValidateIdentifierCharacters(identifier, paramName);
+   }
+
+   private static void ValidateIdentifierCharacters(string identifier, string paramName)
+   {
       for (var i = 0; i < identifier.Length; i++)
       {
          var ch = identifier[i];

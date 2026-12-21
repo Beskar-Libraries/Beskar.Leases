@@ -6,6 +6,9 @@ namespace Beskar.Leases.SqlServer;
 
 internal sealed class SqlServerAppLockHeldConnection
 {
+   public SemaphoreSlim Gate { get; } = new(1, 1);
+   public bool Released { get; set; }
+
    public required SqlConnection Connection { get; init; }
    public required LeaseResource Resource { get; init; }
 

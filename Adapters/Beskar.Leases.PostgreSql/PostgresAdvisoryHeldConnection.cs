@@ -6,6 +6,9 @@ namespace Beskar.Leases.PostgreSql;
 
 internal sealed class PostgresAdvisoryHeldConnection
 {
+   public SemaphoreSlim Gate { get; } = new(1, 1);
+   public bool Released { get; set; }
+
    public required NpgsqlConnection Connection { get; init; }
    public required LeaseResource Resource { get; init; }
    public required LeaseMode Mode { get; set; }

@@ -300,6 +300,7 @@ internal sealed class LeaseHandle : ILeaseHandle
       }
       catch
       {
+         // ignored
       }
 
       return new(newToken);
@@ -355,6 +356,7 @@ internal sealed class LeaseHandle : ILeaseHandle
          }
          catch
          {
+            // ignored
          }
       }
       else
@@ -401,6 +403,7 @@ internal sealed class LeaseHandle : ILeaseHandle
             }
             catch (ObjectDisposedException)
             {
+               // ignored
             }
 
             toDispose.Dispose();
@@ -462,6 +465,7 @@ internal sealed class LeaseHandle : ILeaseHandle
       }
       catch (OperationCanceledException)
       {
+         // ignored
       }
       catch
       {
@@ -504,6 +508,7 @@ internal sealed class LeaseHandle : ILeaseHandle
       }
       catch (ObjectDisposedException)
       {
+         // ignored
       }
    }
 
@@ -541,6 +546,7 @@ internal sealed class LeaseHandle : ILeaseHandle
          }
          catch (ObjectDisposedException)
          {
+            // ignored
          }
       }
    }
@@ -572,6 +578,7 @@ internal sealed class LeaseHandle : ILeaseHandle
       }
       catch
       {
+         // ignored
       }
    }
 
@@ -593,9 +600,11 @@ internal sealed class LeaseHandle : ILeaseHandle
       }
       catch (OperationCanceledException)
       {
+         // ignored
       }
       catch (ObjectDisposedException)
       {
+         // ignored
       }
    }
 
@@ -612,6 +621,7 @@ internal sealed class LeaseHandle : ILeaseHandle
       }
       catch (ObjectDisposedException)
       {
+         // ignored
       }
    }
 

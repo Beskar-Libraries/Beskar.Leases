@@ -10,8 +10,9 @@ namespace Beskar.Leases.PostgreSql;
 
 /// <summary>
 /// Cluster-ready PostgreSQL <see cref="ILeaseStore"/> powered by <see cref="NpgsqlDataSource"/>,
-/// single-roundtrip pipelined <see cref="NpgsqlBatch"/> atomic CTEs, strictly monotonic fencing tokens,
-/// reader-writer upgrade/downgrade, counting semaphores, owner bulk-revocation, and optional <c>UNLOGGED</c> tables.
+/// single-roundtrip pipelined <see cref="NpgsqlBatch"/> atomic CTEs, authoritative database server UTC timestamps,
+/// strictly monotonic fencing tokens, reader-writer upgrade/downgrade, counting semaphores, owner bulk-revocation,
+/// and optional <c>UNLOGGED</c> active-holders tables.
 /// </summary>
 public sealed class PostgreSqlLeaseStore : ILeaseStore
 {
@@ -28,14 +29,17 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
    {
       ArgumentNullException.ThrowIfNull(options);
 
-      if (options.DataSource is not null)
+      var cloned = options.Clone();
+      Sql = new PostgreSqlLeaseSql(cloned.SchemaName, cloned.TablePrefix, cloned.UseUnloggedTables);
+
+      if (cloned.DataSource is not null)
       {
-         _dataSource = options.DataSource;
+         _dataSource = cloned.DataSource;
          _ownsDataSource = false;
       }
-      else if (!string.IsNullOrWhiteSpace(options.ConnectionString))
+      else if (!string.IsNullOrWhiteSpace(cloned.ConnectionString))
       {
-         _dataSource = NpgsqlDataSource.Create(options.ConnectionString);
+         _dataSource = NpgsqlDataSource.Create(cloned.ConnectionString);
          _ownsDataSource = true;
       }
       else
@@ -43,9 +47,8 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
          throw new ArgumentException("Either DataSource or ConnectionString must be provided.", nameof(options));
       }
 
-      _options = options;
+      _options = cloned;
       _timeProvider = timeProvider ?? TimeProvider.System;
-      Sql = new PostgreSqlLeaseSql(options.SchemaName, options.TablePrefix, options.UseUnloggedTables);
    }
 
    /// <summary>Gets the precompiled SQL catalog used by this store.</summary>
@@ -68,13 +71,33 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
 
       try
       {
+         if (Volatile.Read(ref _disposed) != 0)
+         {
+            throw new ObjectDisposedException(nameof(PostgreSqlLeaseStore));
+         }
+
          if (_initialized)
          {
             return;
          }
 
-         await using var cmd = _dataSource.CreateCommand(Sql.CreateSchemaSql);
-         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+         var (classId, objId) = PostgreSqlLeaseSql.ComputeSchemaLockKey(Sql.SchemaName, Sql.TablePrefix, "ddl");
+         await using var conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+         await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+         await using (var lockCmd = new NpgsqlCommand(Sql.AdvisoryXactLockSql, conn, tx))
+         {
+            lockCmd.Parameters.AddWithValue("lockClassId", NpgsqlDbType.Integer, classId);
+            lockCmd.Parameters.AddWithValue("lockObjId", NpgsqlDbType.Integer, objId);
+            await lockCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+         }
+
+         await using (var ddlCmd = new NpgsqlCommand(Sql.CreateSchemaSql, conn, tx))
+         {
+            await ddlCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+         }
+
+         await tx.CommitAsync(ct).ConfigureAwait(false);
          _initialized = true;
       }
       finally
@@ -111,28 +134,26 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
       {
          await EnsureInitializedIfEnabledAsync(ct).ConfigureAwait(false);
 
-         var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
-         var expiresTicks = AddTicksSaturating(nowTicks, request.Ttl.Ticks);
          var effectiveMax = request.Mode == LeaseMode.Semaphore ? request.MaxConcurrency : 1;
-         var lockKey = unchecked((long)request.Resource.ComputeHash64());
+         var (lockClassId, lockObjId) = PostgreSqlLeaseSql.ComputeTransactionLockKey(Sql.SchemaName, Sql.TablePrefix, request.Resource);
 
          await using var batch = _dataSource.CreateBatch();
 
          batch.BatchCommands.Add(new NpgsqlBatchCommand("BEGIN;"));
 
          var lockBatchCmd = new NpgsqlBatchCommand(Sql.AdvisoryXactLockSql);
-         lockBatchCmd.Parameters.AddWithValue("lockKey", NpgsqlDbType.Bigint, lockKey);
+         lockBatchCmd.Parameters.AddWithValue("lockClassId", NpgsqlDbType.Integer, lockClassId);
+         lockBatchCmd.Parameters.AddWithValue("lockObjId", NpgsqlDbType.Integer, lockObjId);
          batch.BatchCommands.Add(lockBatchCmd);
 
          var acquireBatchCmd = new NpgsqlBatchCommand(Sql.TryAcquireAtomicSql);
          AddResourceParams(acquireBatchCmd.Parameters, request.Resource);
-         acquireBatchCmd.Parameters.AddWithValue("now", NpgsqlDbType.Bigint, nowTicks);
+         AddNowParam(acquireBatchCmd.Parameters);
+         acquireBatchCmd.Parameters.AddWithValue("ttlTicks", NpgsqlDbType.Bigint, request.Ttl.Ticks);
          acquireBatchCmd.Parameters.AddWithValue("mode", NpgsqlDbType.Smallint, (short)request.Mode);
          acquireBatchCmd.Parameters.AddWithValue("maxConc", NpgsqlDbType.Integer, effectiveMax);
          acquireBatchCmd.Parameters.AddWithValue("leaseId", NpgsqlDbType.Text, request.LeaseId);
          acquireBatchCmd.Parameters.AddWithValue("ownerId", NpgsqlDbType.Text, request.OwnerId);
-         acquireBatchCmd.Parameters.AddWithValue("acquired", NpgsqlDbType.Bigint, nowTicks);
-         acquireBatchCmd.Parameters.AddWithValue("expires", NpgsqlDbType.Bigint, expiresTicks);
          acquireBatchCmd.Parameters.AddWithValue("meta", NpgsqlDbType.Text, (object?)request.Metadata ?? DBNull.Value);
          batch.BatchCommands.Add(acquireBatchCmd);
 
@@ -141,6 +162,8 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
          var granted = false;
          var tokenValue = 0UL;
          var activeHolders = 0;
+         var acquiredTicks = 0L;
+         var expiresTicks = 0L;
 
          await using (var reader = await batch.ExecuteReaderAsync(ct).ConfigureAwait(false))
          {
@@ -151,6 +174,8 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
                granted = reader.GetBoolean(0);
                tokenValue = unchecked((ulong)reader.GetInt64(1));
                activeHolders = reader.GetInt32(2);
+               acquiredTicks = reader.GetInt64(3);
+               expiresTicks = reader.GetInt64(4);
             }
 
             while (await reader.NextResultAsync(ct).ConfigureAwait(false))
@@ -169,7 +194,7 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
             request.OwnerId,
             request.LeaseId,
             new FencingToken(tokenValue),
-            new DateTimeOffset(nowTicks, TimeSpan.Zero),
+            new DateTimeOffset(acquiredTicks, TimeSpan.Zero),
             new DateTimeOffset(expiresTicks, TimeSpan.Zero),
             activeHolders,
             effectiveMax));
@@ -204,20 +229,21 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
       {
          await EnsureInitializedIfEnabledAsync(ct).ConfigureAwait(false);
 
-         var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
-         var newExpires = AddTicksSaturating(nowTicks, ttl.Ticks);
-
          await using var cmd = _dataSource.CreateCommand(Sql.RenewSql);
          AddResourceParams(cmd.Parameters, resource);
+         AddNowParam(cmd.Parameters);
          cmd.Parameters.AddWithValue("leaseId", NpgsqlDbType.Text, leaseId);
          cmd.Parameters.AddWithValue("token", NpgsqlDbType.Bigint, unchecked((long)fencingToken.Value));
-         cmd.Parameters.AddWithValue("now", NpgsqlDbType.Bigint, nowTicks);
-         cmd.Parameters.AddWithValue("newExpires", NpgsqlDbType.Bigint, newExpires);
+         cmd.Parameters.AddWithValue("ttlTicks", NpgsqlDbType.Bigint, ttl.Ticks);
 
-         var affected = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-         return affected == 0
-            ? new(LeaseError.LeaseLost(resource))
-            : new(new DateTimeOffset(newExpires, TimeSpan.Zero));
+         var scalar = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+
+         if (scalar is null || scalar is DBNull)
+         {
+            return new(LeaseError.LeaseLost(resource));
+         }
+
+         return new(new DateTimeOffset((long)scalar, TimeSpan.Zero));
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
@@ -243,6 +269,7 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
 
          await using var cmd = _dataSource.CreateCommand(Sql.ReleaseSql);
          AddResourceParams(cmd.Parameters, resource);
+         AddNowParam(cmd.Parameters);
          cmd.Parameters.AddWithValue("leaseId", NpgsqlDbType.Text, leaseId);
          cmd.Parameters.AddWithValue("token", NpgsqlDbType.Bigint, unchecked((long)fencingToken.Value));
 
@@ -279,24 +306,23 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
       {
          await EnsureInitializedIfEnabledAsync(ct).ConfigureAwait(false);
 
-         var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
-         var newExpires = AddTicksSaturating(nowTicks, ttl.Ticks);
-         var lockKey = unchecked((long)resource.ComputeHash64());
+         var (lockClassId, lockObjId) = PostgreSqlLeaseSql.ComputeTransactionLockKey(Sql.SchemaName, Sql.TablePrefix, resource);
 
          await using var batch = _dataSource.CreateBatch();
 
          batch.BatchCommands.Add(new NpgsqlBatchCommand("BEGIN;"));
 
          var lockCmd = new NpgsqlBatchCommand(Sql.AdvisoryXactLockSql);
-         lockCmd.Parameters.AddWithValue("lockKey", NpgsqlDbType.Bigint, lockKey);
+         lockCmd.Parameters.AddWithValue("lockClassId", NpgsqlDbType.Integer, lockClassId);
+         lockCmd.Parameters.AddWithValue("lockObjId", NpgsqlDbType.Integer, lockObjId);
          batch.BatchCommands.Add(lockCmd);
 
          var upgradeCmd = new NpgsqlBatchCommand(Sql.UpgradeAtomicSql);
          AddResourceParams(upgradeCmd.Parameters, resource);
-         upgradeCmd.Parameters.AddWithValue("now", NpgsqlDbType.Bigint, nowTicks);
+         AddNowParam(upgradeCmd.Parameters);
          upgradeCmd.Parameters.AddWithValue("leaseId", NpgsqlDbType.Text, leaseId);
          upgradeCmd.Parameters.AddWithValue("token", NpgsqlDbType.Bigint, unchecked((long)fencingToken.Value));
-         upgradeCmd.Parameters.AddWithValue("newExpires", NpgsqlDbType.Bigint, newExpires);
+         upgradeCmd.Parameters.AddWithValue("ttlTicks", NpgsqlDbType.Bigint, ttl.Ticks);
          batch.BatchCommands.Add(upgradeCmd);
 
          batch.BatchCommands.Add(new NpgsqlBatchCommand("COMMIT;"));
@@ -305,6 +331,7 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
          var ownerId = string.Empty;
          var acquiredTicks = 0L;
          var newToken = 0UL;
+         var expiresTicks = 0L;
 
          await using (var reader = await batch.ExecuteReaderAsync(ct).ConfigureAwait(false))
          {
@@ -316,6 +343,7 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
                ownerId = reader.GetString(1);
                acquiredTicks = reader.GetInt64(2);
                newToken = unchecked((ulong)reader.GetInt64(3));
+               expiresTicks = reader.GetInt64(4);
             }
 
             while (await reader.NextResultAsync(ct).ConfigureAwait(false))
@@ -335,7 +363,7 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
                leaseId,
                new FencingToken(newToken),
                new DateTimeOffset(acquiredTicks, TimeSpan.Zero),
-               new DateTimeOffset(newExpires, TimeSpan.Zero),
+               new DateTimeOffset(expiresTicks, TimeSpan.Zero),
                1,
                1))
          };
@@ -370,24 +398,23 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
       {
          await EnsureInitializedIfEnabledAsync(ct).ConfigureAwait(false);
 
-         var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
-         var newExpires = AddTicksSaturating(nowTicks, ttl.Ticks);
-         var lockKey = unchecked((long)resource.ComputeHash64());
+         var (lockClassId, lockObjId) = PostgreSqlLeaseSql.ComputeTransactionLockKey(Sql.SchemaName, Sql.TablePrefix, resource);
 
          await using var batch = _dataSource.CreateBatch();
 
          batch.BatchCommands.Add(new NpgsqlBatchCommand("BEGIN;"));
 
          var lockCmd = new NpgsqlBatchCommand(Sql.AdvisoryXactLockSql);
-         lockCmd.Parameters.AddWithValue("lockKey", NpgsqlDbType.Bigint, lockKey);
+         lockCmd.Parameters.AddWithValue("lockClassId", NpgsqlDbType.Integer, lockClassId);
+         lockCmd.Parameters.AddWithValue("lockObjId", NpgsqlDbType.Integer, lockObjId);
          batch.BatchCommands.Add(lockCmd);
 
          var downgradeCmd = new NpgsqlBatchCommand(Sql.DowngradeAtomicSql);
          AddResourceParams(downgradeCmd.Parameters, resource);
-         downgradeCmd.Parameters.AddWithValue("now", NpgsqlDbType.Bigint, nowTicks);
+         AddNowParam(downgradeCmd.Parameters);
          downgradeCmd.Parameters.AddWithValue("leaseId", NpgsqlDbType.Text, leaseId);
          downgradeCmd.Parameters.AddWithValue("token", NpgsqlDbType.Bigint, unchecked((long)fencingToken.Value));
-         downgradeCmd.Parameters.AddWithValue("newExpires", NpgsqlDbType.Bigint, newExpires);
+         downgradeCmd.Parameters.AddWithValue("ttlTicks", NpgsqlDbType.Bigint, ttl.Ticks);
          batch.BatchCommands.Add(downgradeCmd);
 
          batch.BatchCommands.Add(new NpgsqlBatchCommand("COMMIT;"));
@@ -396,6 +423,7 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
          var ownerId = string.Empty;
          var acquiredTicks = 0L;
          var newToken = 0UL;
+         var expiresTicks = 0L;
 
          await using (var reader = await batch.ExecuteReaderAsync(ct).ConfigureAwait(false))
          {
@@ -407,6 +435,7 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
                ownerId = reader.GetString(1);
                acquiredTicks = reader.GetInt64(2);
                newToken = unchecked((ulong)reader.GetInt64(3));
+               expiresTicks = reader.GetInt64(4);
             }
 
             while (await reader.NextResultAsync(ct).ConfigureAwait(false))
@@ -425,7 +454,7 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
                leaseId,
                new FencingToken(newToken),
                new DateTimeOffset(acquiredTicks, TimeSpan.Zero),
-               new DateTimeOffset(newExpires, TimeSpan.Zero),
+               new DateTimeOffset(expiresTicks, TimeSpan.Zero),
                1,
                1))
          };
@@ -454,6 +483,7 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
          var sqlText = string.IsNullOrEmpty(leaseId) ? Sql.ForceRevokeAllSql : Sql.ForceRevokeSingleSql;
          await using var cmd = _dataSource.CreateCommand(sqlText);
          AddResourceParams(cmd.Parameters, resource);
+         AddNowParam(cmd.Parameters);
 
          if (!string.IsNullOrEmpty(leaseId))
          {
@@ -493,6 +523,7 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
          var affected = new HashSet<LeaseResource>();
          await using var cmd = _dataSource.CreateCommand(Sql.RevokeByOwnerSql);
          cmd.Parameters.AddWithValue("ownerId", NpgsqlDbType.Text, ownerId);
+         AddNowParam(cmd.Parameters);
 
          await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
 
@@ -526,7 +557,7 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
          var list = new List<LeaseSnapshot>();
          await using var cmd = _dataSource.CreateCommand(Sql.InspectSql);
          AddResourceParams(cmd.Parameters, resource);
-         cmd.Parameters.AddWithValue("now", NpgsqlDbType.Bigint, _timeProvider.GetUtcNow().UtcTicks);
+         AddNowParam(cmd.Parameters);
 
          await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
 
@@ -560,7 +591,7 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
 
          var list = new List<LeaseSnapshot>();
          await using var cmd = _dataSource.CreateCommand(Sql.ListActiveSql);
-         cmd.Parameters.AddWithValue("now", NpgsqlDbType.Bigint, _timeProvider.GetUtcNow().UtcTicks);
+         AddNowParam(cmd.Parameters);
          cmd.Parameters.AddWithValue("kind", NpgsqlDbType.Smallint, kindFilter.HasValue ? (short)kindFilter.Value : DBNull.Value);
 
          await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
@@ -609,7 +640,7 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
          var list = new List<LeaseSnapshot>();
          await using var cmd = _dataSource.CreateCommand(Sql.ListByOwnerSql);
          cmd.Parameters.AddWithValue("ownerId", NpgsqlDbType.Text, ownerId);
-         cmd.Parameters.AddWithValue("now", NpgsqlDbType.Bigint, _timeProvider.GetUtcNow().UtcTicks);
+         AddNowParam(cmd.Parameters);
 
          await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
 
@@ -639,7 +670,7 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
          await EnsureInitializedIfEnabledAsync(ct).ConfigureAwait(false);
 
          await using var cmd = _dataSource.CreateCommand(Sql.PurgeExpiredSql);
-         cmd.Parameters.AddWithValue("now", NpgsqlDbType.Bigint, _timeProvider.GetUtcNow().UtcTicks);
+         AddNowParam(cmd.Parameters);
 
          var deleted = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
          return new(deleted);
@@ -662,18 +693,16 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
       {
          await _dataSource.DisposeAsync().ConfigureAwait(false);
       }
-
-      _initGate.Dispose();
    }
 
    private ValueTask EnsureInitializedIfEnabledAsync(CancellationToken ct)
       => _options.AutoCreateSchema && !_initialized ? EnsureSchemaAsync(ct) : ValueTask.CompletedTask;
 
-   private static long AddTicksSaturating(long nowTicks, long deltaTicks)
-   {
-      var maxTicks = DateTimeOffset.MaxValue.UtcTicks;
-      return deltaTicks >= maxTicks - nowTicks ? maxTicks : nowTicks + deltaTicks;
-   }
+   private void AddNowParam(NpgsqlParameterCollection parameters)
+      => parameters.AddWithValue(
+         "now",
+         NpgsqlDbType.Bigint,
+         _options.UseClientClock ? _timeProvider.GetUtcNow().UtcTicks : DBNull.Value);
 
    private static void AddResourceParams(NpgsqlParameterCollection parameters, LeaseResource resource)
    {
