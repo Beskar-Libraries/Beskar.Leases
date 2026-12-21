@@ -36,6 +36,9 @@
       <Project Path="Examples/Beskar.Leases.Example.Mqtt/Beskar.Leases.Example.Mqtt.csproj" />
       <Project Path="Examples/Beskar.Leases.Example.Audit/Beskar.Leases.Example.Audit.csproj" />
    </Folder>
+   <Folder Name="/Benchmarks/">
+      <Project Path="Benchmarks/Beskar.Leases.Benchmarks/Beskar.Leases.Benchmarks.csproj" />
+   </Folder>
    <Folder Name="/Documentation/">
       <File Path="Documentation/README.md" />
    </Folder>
