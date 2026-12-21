@@ -42,4 +42,17 @@
    <Folder Name="/Documentation/">
       <File Path="Documentation/README.md" />
    </Folder>
+   <Folder Name="/Documentation/Core/">
+      <File Path="Documentation/Core/LeaseManager-And-Patterns.md" />
+      <File Path="Documentation/Core/Primitives-And-Fencing.md" />
+      <File Path="Documentation/Core/Source-Generator-And-Telemetry.md" />
+   </Folder>
+   <Folder Name="/Documentation/Adapters/">
+      <File Path="Documentation/Adapters/Audit.md" />
+      <File Path="Documentation/Adapters/Mqtt.md" />
+      <File Path="Documentation/Adapters/PostgreSql.md" />
+      <File Path="Documentation/Adapters/Raft.md" />
+      <File Path="Documentation/Adapters/Sqlite.md" />
+      <File Path="Documentation/Adapters/SqlServer.md" />
+   </Folder>
 </Solution>
