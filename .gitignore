@@ -43,5 +43,6 @@ coverage*.xml
 *.db-shm
 *.db-wal
 *.sqlite
+!*.sqlite/
 *.sqlite-shm
 *.sqlite-wal
