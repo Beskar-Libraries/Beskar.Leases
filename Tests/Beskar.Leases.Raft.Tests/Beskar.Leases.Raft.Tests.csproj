@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+   <PropertyGroup>
+      <OutputType>Exe</OutputType>
+      <IsTestProject>true</IsTestProject>
+   </PropertyGroup>
+
+   <ItemGroup>
+      <ProjectReference Include="..\..\Core\Beskar.Leases.Contracts\Beskar.Leases.Contracts.csproj" />
+      <ProjectReference Include="..\..\Core\Beskar.Leases\Beskar.Leases.csproj" />
+      <ProjectReference Include="..\..\Adapters\Beskar.Leases.Raft\Beskar.Leases.Raft.csproj" />
+   </ItemGroup>
+
+   <ItemGroup>
+      <PackageReference Include="Beskar.Networking.Transports.Memory" />
+      <PackageReference Include="TUnit" />
+   </ItemGroup>
+
+</Project>

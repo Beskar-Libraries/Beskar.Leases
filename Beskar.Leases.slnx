@@ -29,6 +29,17 @@
       <Project Path="Adapters/Beskar.Leases.Mqtt/Beskar.Leases.Mqtt.csproj" />
       <Project Path="Adapters/Beskar.Leases.Audit/Beskar.Leases.Audit.csproj" />
    </Folder>
+   <Folder Name="/Tests/">
+      <Project Path="Tests/Beskar.Leases.Contracts.Tests/Beskar.Leases.Contracts.Tests.csproj" />
+      <Project Path="Tests/Beskar.Leases.Tests/Beskar.Leases.Tests.csproj" />
+      <Project Path="Tests/Beskar.Leases.Generator.Tests/Beskar.Leases.Generator.Tests.csproj" />
+      <Project Path="Tests/Beskar.Leases.Sqlite.Tests/Beskar.Leases.Sqlite.Tests.csproj" />
+      <Project Path="Tests/Beskar.Leases.PostgreSql.Tests/Beskar.Leases.PostgreSql.Tests.csproj" />
+      <Project Path="Tests/Beskar.Leases.SqlServer.Tests/Beskar.Leases.SqlServer.Tests.csproj" />
+      <Project Path="Tests/Beskar.Leases.Raft.Tests/Beskar.Leases.Raft.Tests.csproj" />
+      <Project Path="Tests/Beskar.Leases.Mqtt.Tests/Beskar.Leases.Mqtt.Tests.csproj" />
+      <Project Path="Tests/Beskar.Leases.Audit.Tests/Beskar.Leases.Audit.Tests.csproj" />
+   </Folder>
    <Folder Name="/Examples/">
       <Project Path="Examples/Beskar.Leases.Example.Core/Beskar.Leases.Example.Core.csproj" />
       <Project Path="Examples/Beskar.Leases.Example.Database/Beskar.Leases.Example.Database.csproj" />

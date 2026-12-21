@@ -97,6 +97,7 @@ public sealed class SqliteLeaseStore : ILeaseStore
          var effectiveMax = request.Mode == LeaseMode.Semaphore ? request.MaxConcurrency : 1;
 
          await using var tx = conn.BeginTransaction(IsolationLevel.Serializable, deferred: false);
+         var committed = false;
 
          try
          {
@@ -140,6 +141,7 @@ public sealed class SqliteLeaseStore : ILeaseStore
             if (!compatible)
             {
                await tx.CommitAsync(ct).ConfigureAwait(false);
+               committed = true;
                return new(LeaseError.AlreadyHeld(request.Resource));
             }
 
@@ -172,6 +174,7 @@ public sealed class SqliteLeaseStore : ILeaseStore
             }
 
             await tx.CommitAsync(ct).ConfigureAwait(false);
+            committed = true;
 
             return new(new LeaseGrant(
                request.Resource,
@@ -186,7 +189,11 @@ public sealed class SqliteLeaseStore : ILeaseStore
          }
          catch (Exception ex) when (ex is not OperationCanceledException)
          {
-            await tx.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+            if (!committed)
+            {
+               await tx.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+
             return new(LeaseError.StoreUnavailable($"SQLite lease acquire failed: {ex.Message}"));
          }
       }
@@ -328,6 +335,7 @@ public sealed class SqliteLeaseStore : ILeaseStore
          var newExpires = AddTicksSaturating(nowTicks, ttl.Ticks);
 
          await using var tx = conn.BeginTransaction(IsolationLevel.Serializable, deferred: false);
+         var committed = false;
 
          try
          {
@@ -372,18 +380,21 @@ public sealed class SqliteLeaseStore : ILeaseStore
             if (!found)
             {
                await tx.CommitAsync(ct).ConfigureAwait(false);
+               committed = true;
                return new(LeaseError.LeaseLost(resource));
             }
 
             if (holderMode != LeaseMode.Read)
             {
                await tx.CommitAsync(ct).ConfigureAwait(false);
+               committed = true;
                return new(LeaseError.InvalidModeTransition("Only active Read leases can be upgraded to Exclusive."));
             }
 
             if (totalCount > 1)
             {
                await tx.CommitAsync(ct).ConfigureAwait(false);
+               committed = true;
                return new(LeaseError.UpgradeBlocked(resource));
             }
 
@@ -411,6 +422,7 @@ public sealed class SqliteLeaseStore : ILeaseStore
             }
 
             await tx.CommitAsync(ct).ConfigureAwait(false);
+            committed = true;
 
             return new(new LeaseGrant(
                resource,
@@ -425,7 +437,11 @@ public sealed class SqliteLeaseStore : ILeaseStore
          }
          catch (Exception ex) when (ex is not OperationCanceledException)
          {
-            await tx.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+            if (!committed)
+            {
+               await tx.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+
             return new(LeaseError.StoreUnavailable($"SQLite lease upgrade failed: {ex.Message}"));
          }
       }
@@ -469,6 +485,7 @@ public sealed class SqliteLeaseStore : ILeaseStore
          var newExpires = AddTicksSaturating(nowTicks, ttl.Ticks);
 
          await using var tx = conn.BeginTransaction(IsolationLevel.Serializable, deferred: false);
+         var committed = false;
 
          try
          {
@@ -508,12 +525,14 @@ public sealed class SqliteLeaseStore : ILeaseStore
             if (!found)
             {
                await tx.CommitAsync(ct).ConfigureAwait(false);
+               committed = true;
                return new(LeaseError.LeaseLost(resource));
             }
 
             if (holderMode != LeaseMode.Exclusive)
             {
                await tx.CommitAsync(ct).ConfigureAwait(false);
+               committed = true;
                return new(LeaseError.InvalidModeTransition("Only active Exclusive leases can be downgraded to Read."));
             }
 
@@ -541,6 +560,7 @@ public sealed class SqliteLeaseStore : ILeaseStore
             }
 
             await tx.CommitAsync(ct).ConfigureAwait(false);
+            committed = true;
 
             return new(new LeaseGrant(
                resource,
@@ -555,7 +575,11 @@ public sealed class SqliteLeaseStore : ILeaseStore
          }
          catch (Exception ex) when (ex is not OperationCanceledException)
          {
-            await tx.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+            if (!committed)
+            {
+               await tx.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+
             return new(LeaseError.StoreUnavailable($"SQLite lease downgrade failed: {ex.Message}"));
          }
       }
@@ -639,6 +663,7 @@ public sealed class SqliteLeaseStore : ILeaseStore
          var affected = new HashSet<LeaseResource>();
 
          await using var tx = conn.BeginTransaction(IsolationLevel.Serializable, deferred: false);
+         var committed = false;
 
          try
          {
@@ -657,11 +682,16 @@ public sealed class SqliteLeaseStore : ILeaseStore
             }
 
             await tx.CommitAsync(ct).ConfigureAwait(false);
+            committed = true;
             return new(new List<LeaseResource>(affected));
          }
          catch (Exception ex) when (ex is not OperationCanceledException)
          {
-            await tx.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+            if (!committed)
+            {
+               await tx.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+
             return new(LeaseError.StoreUnavailable($"SQLite revoke by owner failed: {ex.Message}"));
          }
       }
@@ -932,7 +962,10 @@ public sealed class SqliteLeaseStore : ILeaseStore
    }
 
    private static long AddTicksSaturating(long nowTicks, long deltaTicks)
-      => deltaTicks >= long.MaxValue - nowTicks ? long.MaxValue : nowTicks + deltaTicks;
+   {
+      var maxTicks = DateTimeOffset.MaxValue.UtcTicks;
+      return deltaTicks >= maxTicks - nowTicks ? maxTicks : nowTicks + deltaTicks;
+   }
 
    private static void AddResourceParams(SqliteCommand cmd, LeaseResource resource)
    {

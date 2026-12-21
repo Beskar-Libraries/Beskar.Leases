@@ -426,7 +426,8 @@ public sealed class LeaseManager : ILeaseManager
 
          if (_store is IWaitableLeaseStore waitable)
          {
-            await waitable.WaitForReleaseAsync(resource, remaining, mode, ct).ConfigureAwait(false);
+            var storeWait = TimeSpan.FromMilliseconds(Math.Min(remaining.TotalMilliseconds, maxPollMs));
+            await waitable.WaitForReleaseAsync(resource, storeWait, mode, ct).ConfigureAwait(false);
          }
          else if (_notificationBus is not NullLeaseNotificationBus)
          {

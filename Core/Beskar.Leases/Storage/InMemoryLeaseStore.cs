@@ -120,7 +120,7 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
 
       var shard = GetShard(request.Resource);
       var effectiveMax = request.Mode == LeaseMode.Semaphore ? request.MaxConcurrency : 1;
-      var expiresAtTicks = nowUtcTicks + request.Ttl.Ticks;
+      var expiresAtTicks = AddTicksSaturating(nowUtcTicks, request.Ttl.Ticks);
 
       lock (shard.Gate)
       {
@@ -220,7 +220,7 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
 
             if (string.Equals(holder.LeaseId, leaseId, StringComparison.Ordinal) && holder.FencingToken == fencingToken)
             {
-               var newExpires = nowUtcTicks + ttl.Ticks;
+               var newExpires = AddTicksSaturating(nowUtcTicks, ttl.Ticks);
                holder.ExpiresAtUtcTicks = newExpires;
                state.Holders[i] = holder;
                return new(new DateTimeOffset(newExpires, TimeSpan.Zero));
@@ -350,7 +350,7 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
          }
 
          var newToken = new FencingToken(++state.LastFencingToken);
-         var newExpires = nowUtcTicks + ttl.Ticks;
+         var newExpires = AddTicksSaturating(nowUtcTicks, ttl.Ticks);
 
          var upgraded = new InMemoryLeaseHolder
          {
@@ -439,7 +439,7 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
          }
 
          var newToken = new FencingToken(++state.LastFencingToken);
-         var newExpires = nowUtcTicks + ttl.Ticks;
+         var newExpires = AddTicksSaturating(nowUtcTicks, ttl.Ticks);
 
          var downgraded = new InMemoryLeaseHolder
          {
@@ -1219,6 +1219,12 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
             && state.Holders.Count < Math.Min(state.Holders[0].MaxConcurrency, requestedMaxConcurrency),
          _ => false
       };
+   }
+
+   private static long AddTicksSaturating(long nowTicks, long deltaTicks)
+   {
+      var maxTicks = DateTimeOffset.MaxValue.UtcTicks;
+      return deltaTicks >= maxTicks - nowTicks ? maxTicks : nowTicks + deltaTicks;
    }
 
    private static LeaseSnapshot ToSnapshot(LeaseResource resource, InMemoryLeaseHolder holder)

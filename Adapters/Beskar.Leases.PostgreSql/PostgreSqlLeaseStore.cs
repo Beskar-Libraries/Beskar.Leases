@@ -670,7 +670,10 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
       => _options.AutoCreateSchema && !_initialized ? EnsureSchemaAsync(ct) : ValueTask.CompletedTask;
 
    private static long AddTicksSaturating(long nowTicks, long deltaTicks)
-      => deltaTicks >= long.MaxValue - nowTicks ? long.MaxValue : nowTicks + deltaTicks;
+   {
+      var maxTicks = DateTimeOffset.MaxValue.UtcTicks;
+      return deltaTicks >= maxTicks - nowTicks ? maxTicks : nowTicks + deltaTicks;
+   }
 
    private static void AddResourceParams(NpgsqlParameterCollection parameters, LeaseResource resource)
    {

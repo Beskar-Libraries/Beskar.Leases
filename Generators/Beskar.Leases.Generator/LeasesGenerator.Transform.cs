@@ -291,16 +291,31 @@ public sealed partial class LeasesGenerator
          _ => "internal "
       });
 
+      if (typeSymbol.TypeKind == TypeKind.Struct)
+      {
+         if (typeSymbol.IsReadOnly)
+         {
+            sb.Append("readonly ");
+         }
+
+         sb.Append(typeSymbol.IsRecord ? "partial record struct" : "partial struct");
+         return sb.ToString();
+      }
+
       if (typeSymbol.IsStatic)
       {
          sb.Append("static ");
+      }
+      else if (typeSymbol.IsAbstract)
+      {
+         sb.Append("abstract ");
       }
       else if (typeSymbol.IsSealed)
       {
          sb.Append("sealed ");
       }
 
-      sb.Append("partial class");
+      sb.Append(typeSymbol.IsRecord ? "partial record" : "partial class");
       return sb.ToString();
    }
 

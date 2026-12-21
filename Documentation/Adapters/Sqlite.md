@@ -21,7 +21,7 @@ await using var fileManager = LeaseManager.CreateBuilder()
    .UseSqliteFile("data/leases.db", o =>
    {
       o.TablePrefix = "beskar_leases";
-      o.BusyTimeoutMs = 5_000;
+      o.BusyTimeoutMilliseconds = 5_000;
    })
    .Build();
 
