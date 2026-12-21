@@ -4,8 +4,9 @@
 
 ## Architecture
 
-- **Non-blocking hot path**: `AuditLeaseObserver.OnEvent(in LeaseEvent)` evaluates filtering (`~3.6 ns`, `0 B` when skipped), resolves actor and scope synchronously on the calling thread, and enqueues into a bounded FIFO `Channel<LeaseAuditWorkItem>` via `TryWrite` (`~86 ns`).
-- **Deterministic flushing & graceful drain**: Call `await auditObserver.FlushAsync()` to wait until every previously enqueued event is persisted to `IAuditRecorder`. Disposing the observer (or DI `ServiceProvider`) drains all queued events before completing.
+- **Non-blocking hot path & reserved critical overflow queue**: `AuditLeaseObserver.OnEvent(in LeaseEvent)` evaluates filtering (`~3.6 ns`, `0 B` when skipped), resolves actor and scope synchronously on the calling thread, and enqueues into the primary bounded queue (`MaxQueuedEvents`, default `8192`) to preserve causal FIFO order under normal load. If the primary queue saturates, `[Critical]` revocations (`ForceRevoked`, `OwnerRevoked`) spill into a dedicated reserved channel (`MaxQueuedCriticalEvents`, default `256`) drained ahead of further routine traffic so routine bursts cannot drop break-glass audit records. Configure `OnEventDropped` to observe queue drops.
+- **Evicted owner attribution**: `OwnerRevoked` events record both the acting node (`actorId` / `ownerId`) and the evicted owner (`targetOwnerId`).
+- **Deterministic flushing & graceful drain**: Call `await auditObserver.FlushAsync()` to wait until every previously enqueued routine and critical event is persisted to `IAuditRecorder`. Disposing the observer (or DI `ServiceProvider`) drains all queued events before completing.
 - **High-signal defaults**: Routine renewals (`AuditRenewals`) and transient immediate contentions (`AuditContentions`) default to `false` to prevent log noise, while administrative revocations (`ForceRevoked`, `OwnerRevoked`), leadership transitions (`LeaderElected`, `LeaderSteppedDown`), unexpected losses (`Lost`), and `StoreError` are always audited.
 
 ## Usage (Dependency Injection)
@@ -35,9 +36,9 @@ services.AddBeskarLeases(b => b
 
 You can also wire auditing directly inside `LeaseBuilder`:
 
-- `builder.UseBeskarAudit(configure)` (resolves `IAuditRecorder` from DI)
-- `builder.UseBeskarAudit(auditRecorder, configure)` (standalone without DI)
-- `builder.UseBeskarAudit(observer)` (caller-managed `AuditLeaseObserver`)
+- `builder.UseBeskarAudit(configure)` (resolves `IAuditRecorder` from DI; owned and disposed by DI)
+- `builder.UseBeskarAudit(auditRecorder, configure)` (standalone or DI; owned and drained when `LeaseManager` or DI disposes)
+- `builder.UseBeskarAudit(observer)` (caller-managed `AuditLeaseObserver`; caller retains ownership and disposal in both standalone and DI modes)
 
 ## Event Codes & Default Severities
 

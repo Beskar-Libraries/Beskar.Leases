@@ -16,7 +16,7 @@
 | `LeaseResource.Tenant("acme", "seats")` | `Tenant` | `Tenant:acme:seats` |
 | `LeaseResource.Custom("billing", "batch-9")` | `Custom` | `Custom:billing:batch-9` |
 
-`ComputeHash64()` computes a deterministic, zero-allocation 64-bit FNV-1a hash used for CPU sharding, PostgreSQL advisory lock keys, and MQTT release topic routing.
+`ComputeHash64()` computes a deterministic, zero-allocation 64-bit FNV-1a hash used for CPU sharding and release notification routing. `ComputeSha256()` and `ComputeSha256Hex()` compute a length-delimited UTF-8 SHA-256 digest used for collision-resistant SQL Server clustered keys, case-sensitive `sp_getapplock` resource names, and PostgreSQL advisory lock keys.
 
 ## `FencingToken` & `FencingGuard`
 
@@ -43,12 +43,12 @@ var advanced = guard.TryAdvanceStrict(resource, token);
 All stores and managers validate inputs fail-closed via `LeaseValidation`:
 
 - `LeaseResource`: valid `LeaseResourceKind` (`1..7`), non-empty `Scope` and `Key` (`<= 256` chars each), no control characters or `:`.
-- `OwnerId` and `LeaseId`: non-empty, `<= 256` chars, no control characters.
+- `OwnerId` and `LeaseId`: non-empty, `<= 128` chars, no control characters.
 - `Ttl`: strictly positive (`> TimeSpan.Zero`).
 - `Metadata`: optional, `<= 1024` chars when supplied.
 - `LeaseMode`: valid enum (`Exclusive = 1`, `Read = 2`, `Semaphore = 3`), with `MaxConcurrency >= 1`.
 
-Failures are returned via `Beskar.Memory.Results.Result<T, LeaseError>` / `VoidResult<LeaseError>` without throwing exceptions on expected contention (`AlreadyHeld`, `Timeout`, `LeaseLost`, `UpgradeBlocked`, `InvalidModeTransition`, `NotLeader`, `InvalidResource`, `StoreUnavailable`, `StoreDisposed`, `CorruptedData`, `Cancelled`).
+Failures are returned via `Beskar.Memory.Results.Result<T, LeaseError>` / `VoidResult<LeaseError>` without throwing exceptions on expected contention (`AlreadyHeld`, `Timeout`, `LeaseLost`, `UpgradeBlocked`, `InvalidModeTransition`, `NotLeader`, `InvalidResource`, `InvalidOwner`, `InvalidOptions`, `StoreUnavailable`, `StoreDisposed`, `CorruptedData`). `LeaseError.Message` contains internal diagnostic details and should not be exposed verbatim to untrusted external clients.
 
 ## `LeaseBinaryCodec`
 

@@ -49,11 +49,11 @@ await using var batch = (await manager.AcquireAllAsync(
    [LeaseResource.Entity("account", fromId), LeaseResource.Entity("account", toId)])).Success!;
 ```
 
-`AcquireAllAsync` deduplicates and sorts resources canonically before acquiring them in order, preventing circular AB/BA deadlocks across concurrent workers. Any failure or cancellation releases all already-acquired handles cleanly in reverse order. `batch.LostToken` links every constituent lease's `LostToken`.
+`AcquireAllAsync` deduplicates and sorts resources canonically before acquiring them in order under a single shared batch timeout, preventing circular AB/BA deadlocks across concurrent workers. Any failure, mid-batch loss of an earlier handle, or cancellation releases all already-acquired handles cleanly in reverse order. `batch.LostToken` links every constituent lease's `LostToken`.
 
 ## Automatic Heartbeat Renewal & `LostToken`
 
-When `AutoRenew = true`, `LeaseHandle` renews periodically at `Ttl * RenewRatio`. If renewal fails (network split, force revocation, or store error) or remaining time crosses `ExpirySafetyMargin`, `LostToken` cancels immediately and `IsLost` becomes `true`. Always link critical work to `lease.LostToken` (or use `LeaseDescriptor.RunAsync` / `manager.RunExclusiveAsync`, which link it automatically).
+`LeaseHandle` arms an independent expiry timer via `TimeProvider.CreateTimer` for every handle (even when `AutoRenew = false`). When `AutoRenew = true`, `LeaseHandle` also renews periodically at `Ttl * RenewRatio`. If renewal fails (network split, force revocation, or store error) or remaining time crosses `ExpirySafetyMargin` (defaults to `TimeSpan.Zero`), `LostToken` cancels immediately and `IsLost` becomes `true`. Always link critical work to `lease.LostToken` (or use `LeaseDescriptor.RunAsync` / `manager.RunExclusiveAsync`, which link it automatically).
 
 ## Leader Election & Distributed Barriers
 

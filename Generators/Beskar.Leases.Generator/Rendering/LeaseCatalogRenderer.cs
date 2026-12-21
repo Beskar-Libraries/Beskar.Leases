@@ -2,6 +2,7 @@ using System.Globalization;
 using Beskar.Leases.Generator.Helpers;
 using Beskar.Leases.Generator.Models;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 
 namespace Beskar.Leases.Generator.Rendering;
 
@@ -105,7 +106,7 @@ internal sealed class LeaseCatalogRenderer : CodeRenderer
       for (var i = 0; i < _spec.Entries.Count; i++)
       {
          var comma = i < _spec.Entries.Count - 1 ? "," : string.Empty;
-         writer.WriteLine($"\"{Escape(_spec.Entries[i].MemberName)}\"{comma}");
+         writer.WriteLine($"{Literal(_spec.Entries[i].MemberName)}{comma}");
       }
 
       writer.DecreaseIndent();
@@ -126,83 +127,83 @@ internal sealed class LeaseCatalogRenderer : CodeRenderer
       {
          case LeaseEntryKind.Global:
          {
-            var key = Escape(entry.KeyOrTable);
-            writer.WriteLine($"public static LeaseDescriptor {entry.MemberName} {{ get; }} = new(LeaseResource.Global(\"{key}\"), LeaseMode.Exclusive, 1, {ttlExpr}, {timeoutExpr});");
+            var key = Literal(entry.KeyOrTable);
+            writer.WriteLine($"public static LeaseDescriptor {entry.MemberName} {{ get; }} = new(LeaseResource.Global({key}), LeaseMode.Exclusive, 1, {ttlExpr}, {timeoutExpr});");
             break;
          }
 
          case LeaseEntryKind.Semaphore:
          {
-            var key = Escape(entry.KeyOrTable);
+            var key = Literal(entry.KeyOrTable);
             var maxConc = entry.MaxConcurrency.ToString(CultureInfo.InvariantCulture);
-            writer.WriteLine($"public static LeaseDescriptor {entry.MemberName} {{ get; }} = new(LeaseResource.Global(\"{key}\"), LeaseMode.Semaphore, {maxConc}, {ttlExpr}, {timeoutExpr});");
+            writer.WriteLine($"public static LeaseDescriptor {entry.MemberName} {{ get; }} = new(LeaseResource.Global({key}), LeaseMode.Semaphore, {maxConc}, {ttlExpr}, {timeoutExpr});");
             break;
          }
 
          case LeaseEntryKind.Table:
          {
-            var schema = Escape(entry.ScopeOrSchema);
-            var table = Escape(entry.KeyOrTable);
-            writer.WriteLine($"public static LeaseDescriptor {entry.MemberName} {{ get; }} = new(LeaseResource.Table(\"{schema}\", \"{table}\"), LeaseMode.Exclusive, 1, {ttlExpr}, {timeoutExpr});");
+            var schema = Literal(entry.ScopeOrSchema);
+            var table = Literal(entry.KeyOrTable);
+            writer.WriteLine($"public static LeaseDescriptor {entry.MemberName} {{ get; }} = new(LeaseResource.Table({schema}, {table}), LeaseMode.Exclusive, 1, {ttlExpr}, {timeoutExpr});");
             writer.WriteLine();
             writer.WriteLine($"public static LeaseDescriptor {entry.MemberName}Row(string rowId)");
             writer.IncreaseIndent();
-            writer.WriteLine($"=> new(LeaseResource.TableRow(\"{schema}\", \"{table}\", rowId), LeaseMode.Exclusive, 1, {ttlExpr}, {timeoutExpr});");
+            writer.WriteLine($"=> new(LeaseResource.TableRow({schema}, {table}, rowId), LeaseMode.Exclusive, 1, {ttlExpr}, {timeoutExpr});");
             writer.DecreaseIndent();
             break;
          }
 
          case LeaseEntryKind.Keyed:
          {
-            var scope = Escape(entry.ScopeOrSchema);
+            var scope = Literal(entry.ScopeOrSchema);
             writer.WriteLine($"public static LeaseDescriptor {entry.MemberName}(string id)");
             writer.IncreaseIndent();
-            writer.WriteLine($"=> new(LeaseResource.Entity(\"{scope}\", id), LeaseMode.Exclusive, 1, {ttlExpr}, {timeoutExpr});");
+            writer.WriteLine($"=> new(LeaseResource.Entity({scope}, id), LeaseMode.Exclusive, 1, {ttlExpr}, {timeoutExpr});");
             writer.DecreaseIndent();
             writer.WriteLine();
             writer.WriteLine($"public static LeaseDescriptor {entry.MemberName}(Guid id)");
             writer.IncreaseIndent();
-            writer.WriteLine($"=> new(LeaseResource.Entity(\"{scope}\", id), LeaseMode.Exclusive, 1, {ttlExpr}, {timeoutExpr});");
+            writer.WriteLine($"=> new(LeaseResource.Entity({scope}, id), LeaseMode.Exclusive, 1, {ttlExpr}, {timeoutExpr});");
             writer.DecreaseIndent();
             writer.WriteLine();
             writer.WriteLine($"public static LeaseDescriptor {entry.MemberName}(long id)");
             writer.IncreaseIndent();
-            writer.WriteLine($"=> new(LeaseResource.Entity(\"{scope}\", id), LeaseMode.Exclusive, 1, {ttlExpr}, {timeoutExpr});");
+            writer.WriteLine($"=> new(LeaseResource.Entity({scope}, id), LeaseMode.Exclusive, 1, {ttlExpr}, {timeoutExpr});");
             writer.DecreaseIndent();
             writer.WriteLine();
             writer.WriteLine($"public static LeaseDescriptor {entry.MemberName}(int id)");
             writer.IncreaseIndent();
-            writer.WriteLine($"=> new(LeaseResource.Entity(\"{scope}\", id), LeaseMode.Exclusive, 1, {ttlExpr}, {timeoutExpr});");
+            writer.WriteLine($"=> new(LeaseResource.Entity({scope}, id), LeaseMode.Exclusive, 1, {ttlExpr}, {timeoutExpr});");
             writer.DecreaseIndent();
             break;
          }
 
          case LeaseEntryKind.Tenant:
          {
-            var resourceKey = Escape(entry.KeyOrTable);
+            var resourceKey = Literal(entry.KeyOrTable);
             writer.WriteLine($"public static LeaseDescriptor {entry.MemberName}(string tenantId)");
             writer.IncreaseIndent();
-            writer.WriteLine($"=> new(LeaseResource.Tenant(tenantId, \"{resourceKey}\"), LeaseMode.Exclusive, 1, {ttlExpr}, {timeoutExpr});");
+            writer.WriteLine($"=> new(LeaseResource.Tenant(tenantId, {resourceKey}), LeaseMode.Exclusive, 1, {ttlExpr}, {timeoutExpr});");
             writer.DecreaseIndent();
             break;
          }
 
          case LeaseEntryKind.Partition:
          {
-            var stream = Escape(entry.ScopeOrSchema);
+            var stream = Literal(entry.ScopeOrSchema);
             writer.WriteLine($"public static LeaseDescriptor {entry.MemberName}(int partitionId)");
             writer.IncreaseIndent();
-            writer.WriteLine($"=> new(LeaseResource.Partition(\"{stream}\", partitionId), LeaseMode.Exclusive, 1, {ttlExpr}, {timeoutExpr});");
+            writer.WriteLine($"=> new(LeaseResource.Partition({stream}, partitionId), LeaseMode.Exclusive, 1, {ttlExpr}, {timeoutExpr});");
             writer.DecreaseIndent();
             break;
          }
 
          case LeaseEntryKind.LeaderElection:
          {
-            var key = Escape(entry.KeyOrTable);
+            var key = Literal(entry.KeyOrTable);
             var leaseSeconds = entry.TtlSeconds.ToString(CultureInfo.InvariantCulture);
             var retryMs = entry.RetryIntervalMilliseconds.ToString(CultureInfo.InvariantCulture);
-            writer.WriteLine($"public static LeaseDescriptor {entry.MemberName}Lease {{ get; }} = new(LeaseResource.Global(\"{key}\"), LeaseMode.Exclusive, 1, TimeSpan.FromSeconds({leaseSeconds}), TimeSpan.FromMilliseconds({retryMs}));");
+            writer.WriteLine($"public static LeaseDescriptor {entry.MemberName}Lease {{ get; }} = new(LeaseResource.Global({key}), LeaseMode.Exclusive, 1, TimeSpan.FromSeconds({leaseSeconds}), TimeSpan.FromMilliseconds({retryMs}));");
             writer.WriteLine();
             writer.WriteLine($"public static ILeaderElection Create{entry.MemberName}Election(ILeaseManager manager, string? metadata = null)");
             writer.IncreaseIndent();
@@ -213,6 +214,6 @@ internal sealed class LeaseCatalogRenderer : CodeRenderer
       }
    }
 
-   private static string Escape(string value)
-      => value.Replace("\\", "\\\\").Replace("\"", "\\\"");
+   private static string Literal(string value)
+      => SymbolDisplay.FormatLiteral(value, quote: true);
 }

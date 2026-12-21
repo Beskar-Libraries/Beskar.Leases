@@ -17,7 +17,6 @@
 
    <ItemGroup>
       <PackageReference Include="Beskar.Memory" />
-      <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
    </ItemGroup>
 
    <ItemGroup>
@@ -35,8 +34,13 @@
    </PropertyGroup>
 
    <Target Name="PackAnalyzer">
+      <MSBuild Projects="..\..\Generators\Beskar.Leases.Generator\Beskar.Leases.Generator.csproj"
+               Targets="GetTargetPath"
+               Properties="Configuration=$(Configuration)">
+         <Output TaskParameter="TargetOutputs" ItemName="_LeasesGeneratorAssembly" />
+      </MSBuild>
       <ItemGroup>
-         <TfmSpecificPackageFile Include="..\..\Generators\Beskar.Leases.Generator\bin\$(Configuration)\netstandard2.0\Beskar.Leases.Generator.dll" PackagePath="analyzers/dotnet/cs" />
+         <TfmSpecificPackageFile Include="@(_LeasesGeneratorAssembly)" PackagePath="analyzers/dotnet/cs" />
       </ItemGroup>
    </Target>
 

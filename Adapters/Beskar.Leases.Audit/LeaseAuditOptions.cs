@@ -21,8 +21,14 @@ public sealed class LeaseAuditOptions
    /// <summary>Gets or sets the fallback actor identifier when <see cref="ActorResolver"/> is unset and the event has no owner identifier. Defaults to <c>"system"</c>.</summary>
    public string DefaultActorId { get; set; } = "system";
 
-   /// <summary>Gets or sets the maximum number of buffered audit events awaiting asynchronous dispatch. Defaults to 8192.</summary>
+   /// <summary>Gets or sets the maximum number of buffered routine audit events awaiting asynchronous dispatch. Defaults to 8192.</summary>
    public int MaxQueuedEvents { get; set; } = 8_192;
+
+   /// <summary>
+   /// Gets or sets the reserved queue capacity for critical revocation events (<c>ForceRevoked</c>, <c>OwnerRevoked</c>)
+   /// so bursts of routine lifecycle events cannot drop break-glass audit records. Defaults to 256.
+   /// </summary>
+   public int MaxQueuedCriticalEvents { get; set; } = 256;
 
    /// <summary>Gets or sets whether routine lease acquisition and re-entry events are recorded. Defaults to <see langword="true"/>.</summary>
    public bool AuditAcquisitions { get; set; } = true;
@@ -90,6 +96,9 @@ public sealed class LeaseAuditOptions
    /// <summary>Gets or sets an optional callback notified if the underlying <c>IAuditRecorder</c> throws during background dispatch.</summary>
    public Action<Exception>? OnRecorderException { get; set; }
 
+   /// <summary>Gets or sets an optional callback notified synchronously if an audit event is dropped because its bounded queue is full.</summary>
+   public Action<LeaseEvent>? OnEventDropped { get; set; }
+
    internal void Validate()
    {
       ArgumentException.ThrowIfNullOrWhiteSpace(Category);
@@ -97,5 +106,36 @@ public sealed class LeaseAuditOptions
       ArgumentException.ThrowIfNullOrWhiteSpace(ScopeId);
       ArgumentException.ThrowIfNullOrWhiteSpace(DefaultActorId);
       ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxQueuedEvents);
+      ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxQueuedCriticalEvents);
    }
+
+   internal LeaseAuditOptions Clone()
+      => new()
+      {
+         Category = Category,
+         ScopeType = ScopeType,
+         ScopeId = ScopeId,
+         DefaultActorId = DefaultActorId,
+         MaxQueuedEvents = MaxQueuedEvents,
+         MaxQueuedCriticalEvents = MaxQueuedCriticalEvents,
+         AuditAcquisitions = AuditAcquisitions,
+         AuditReleases = AuditReleases,
+         AuditRenewals = AuditRenewals,
+         AuditContentions = AuditContentions,
+         AuditTimeouts = AuditTimeouts,
+         AuditModeTransitions = AuditModeTransitions,
+         LifecycleSeverity = LifecycleSeverity,
+         RenewalSeverity = RenewalSeverity,
+         ContentionSeverity = ContentionSeverity,
+         ModeTransitionSeverity = ModeTransitionSeverity,
+         LeadershipSeverity = LeadershipSeverity,
+         LossSeverity = LossSeverity,
+         RevocationSeverity = RevocationSeverity,
+         EventFilter = EventFilter,
+         ActorResolver = ActorResolver,
+         ScopeIdResolver = ScopeIdResolver,
+         MessageFormatter = MessageFormatter,
+         OnRecorderException = OnRecorderException,
+         OnEventDropped = OnEventDropped
+      };
 }

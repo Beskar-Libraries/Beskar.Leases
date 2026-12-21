@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using System.Globalization;
 using System.Text;
 using System.Threading;
 using Beskar.Leases.Generator.Helpers;
@@ -13,6 +14,8 @@ namespace Beskar.Leases.Generator;
 
 public sealed partial class LeasesGenerator
 {
+   private const int MaxResourceSegmentLength = 256;
+
    private static MaybeSpec<LeaseCatalogSpec> Transform(
       GeneratorAttributeSyntaxContext context,
       CancellationToken ct)
@@ -32,6 +35,12 @@ public sealed partial class LeasesGenerator
          return diagnostics.BuildFailure();
       }
 
+      if (typeSymbol.IsFileLocal)
+      {
+         diagnostics.Report(FileLocalNotSupportedDiagnosticId, classSyntax.Identifier.GetLocation(), typeSymbol.Name);
+         return diagnostics.BuildFailure();
+      }
+
       var containingTypes = CollectContainingTypes(typeSymbol, classSyntax, diagnostics);
 
       if (diagnostics.HasDiagnostics)
@@ -43,11 +52,25 @@ public sealed partial class LeasesGenerator
 
       if (context.Attributes.Length > 0)
       {
-         prefix = ReadNamedString(context.Attributes[0], "Prefix") ?? string.Empty;
+         var catalogAttr = context.Attributes[0];
+         prefix = ReadNamedString(catalogAttr, "Prefix") ?? string.Empty;
+
+         if (!string.IsNullOrEmpty(prefix) && !IsValidResourceSegment(prefix))
+         {
+            var catalogLoc = catalogAttr.ApplicationSyntaxReference?.GetSyntax(ct).GetLocation() ?? classSyntax.Identifier.GetLocation();
+            diagnostics.Report(InvalidResourceSegmentDiagnosticId, catalogLoc, prefix, typeSymbol.Name);
+            return diagnostics.BuildFailure();
+         }
       }
 
       var entries = ImmutableArray.CreateBuilder<LeaseEntrySpec>();
-      var seenMembers = new HashSet<string>(StringComparer.Ordinal);
+      var seenEntryNames = new HashSet<string>(StringComparer.Ordinal);
+      var seenGeneratedMembers = new HashSet<string>(StringComparer.Ordinal)
+      {
+         "RegisteredLeases",
+         typeSymbol.Name
+      };
+
       var allAttributes = typeSymbol.GetAttributes();
 
       for (var i = 0; i < allAttributes.Length; i++)
@@ -62,7 +85,7 @@ public sealed partial class LeasesGenerator
          }
 
          var location = attr.ApplicationSyntaxReference?.GetSyntax(ct).GetLocation() ?? classSyntax.Identifier.GetLocation();
-         AddEntry(attr, kind, prefix, typeSymbol.Name, location, seenMembers, entries, diagnostics);
+         AddEntry(attr, kind, prefix, typeSymbol.Name, location, seenEntryNames, seenGeneratedMembers, entries, diagnostics);
       }
 
       if (diagnostics.HasDiagnostics)
@@ -74,13 +97,14 @@ public sealed partial class LeasesGenerator
          ? string.Empty
          : typeSymbol.ContainingNamespace.ToDisplayString();
 
-      var hintName = BuildHintName(namespaceName, containingTypes, typeSymbol.Name);
+      var typeNameWithParams = FormatTypeNameWithTypeParameters(typeSymbol);
+      var hintName = BuildHintName(namespaceName, typeSymbol);
       var declarationPrefix = BuildDeclarationPrefix(typeSymbol);
 
       var spec = new LeaseCatalogSpec(
          namespaceName,
          containingTypes,
-         typeSymbol.Name,
+         typeNameWithParams,
          hintName,
          declarationPrefix,
          prefix,
@@ -111,7 +135,17 @@ public sealed partial class LeasesGenerator
             return SequenceArray<ContainingTypeSpec>.Empty;
          }
 
-         stack.Add(new ContainingTypeSpec(BuildDeclarationPrefix(currentSymbol), currentSymbol.Name));
+         if (currentSymbol.IsFileLocal)
+         {
+            var loc = currentSyntax?.Identifier.GetLocation() ?? classSyntax.Identifier.GetLocation();
+            diagnostics.Report(FileLocalNotSupportedDiagnosticId, loc, currentSymbol.Name);
+            return SequenceArray<ContainingTypeSpec>.Empty;
+         }
+
+         stack.Add(new ContainingTypeSpec(
+            BuildDeclarationPrefix(currentSymbol),
+            FormatTypeNameWithTypeParameters(currentSymbol)));
+
          currentSymbol = currentSymbol.ContainingType;
          currentSyntax = currentSyntax?.Parent as TypeDeclarationSyntax;
       }
@@ -128,8 +162,7 @@ public sealed partial class LeasesGenerator
 
    private static string BuildHintName(
       string namespaceName,
-      SequenceArray<ContainingTypeSpec> containingTypes,
-      string typeName)
+      INamedTypeSymbol typeSymbol)
    {
       var sb = new StringBuilder(64);
 
@@ -139,14 +172,56 @@ public sealed partial class LeasesGenerator
          sb.Append('.');
       }
 
-      for (var i = 0; i < containingTypes.Count; i++)
+      var chain = new List<INamedTypeSymbol>();
+
+      for (var current = typeSymbol; current is not null; current = current.ContainingType)
       {
-         sb.Append(containingTypes[i].TypeName);
-         sb.Append('.');
+         chain.Add(current);
       }
 
-      sb.Append(typeName);
+      for (var i = chain.Count - 1; i >= 0; i--)
+      {
+         var part = chain[i];
+         sb.Append(part.Name);
+
+         if (part.Arity > 0)
+         {
+            sb.Append('_');
+            sb.Append(part.Arity.ToString(CultureInfo.InvariantCulture));
+         }
+
+         if (i > 0)
+         {
+            sb.Append('.');
+         }
+      }
+
       sb.Append(".LeaseCatalog.g.cs");
+      return sb.ToString();
+   }
+
+   private static string FormatTypeNameWithTypeParameters(INamedTypeSymbol typeSymbol)
+   {
+      if (typeSymbol.TypeParameters.Length == 0)
+      {
+         return typeSymbol.Name;
+      }
+
+      var sb = new StringBuilder(typeSymbol.Name.Length + (typeSymbol.TypeParameters.Length * 4) + 2);
+      sb.Append(typeSymbol.Name);
+      sb.Append('<');
+
+      for (var i = 0; i < typeSymbol.TypeParameters.Length; i++)
+      {
+         if (i > 0)
+         {
+            sb.Append(", ");
+         }
+
+         sb.Append(typeSymbol.TypeParameters[i].Name);
+      }
+
+      sb.Append('>');
       return sb.ToString();
    }
 
@@ -156,7 +231,8 @@ public sealed partial class LeasesGenerator
       string prefix,
       string catalogTypeName,
       Location? location,
-      HashSet<string> seenMembers,
+      HashSet<string> seenEntryNames,
+      HashSet<string> seenGeneratedMembers,
       ImmutableArray<LeaseEntrySpec>.Builder entries,
       DiagnosticBuilder<LeaseCatalogSpec> diagnostics)
    {
@@ -164,15 +240,22 @@ public sealed partial class LeasesGenerator
          ? s
          : string.Empty;
 
-      if (!SyntaxFacts.IsValidIdentifier(memberName))
+      if (!SyntaxFacts.IsValidIdentifier(memberName)
+         || SyntaxFacts.GetKeywordKind(memberName) != SyntaxKind.None)
       {
          diagnostics.Report(InvalidNameDiagnosticId, location, memberName, catalogTypeName);
          return;
       }
 
-      if (!seenMembers.Add(memberName))
+      if (!seenEntryNames.Add(memberName))
       {
          diagnostics.Report(DuplicateMemberDiagnosticId, location, catalogTypeName, memberName);
+         return;
+      }
+
+      if (!TryReserveGeneratedMembers(kind, memberName, seenGeneratedMembers, out var collidingMember))
+      {
+         diagnostics.Report(DuplicateMemberDiagnosticId, location, catalogTypeName, collidingMember);
          return;
       }
 
@@ -261,7 +344,108 @@ public sealed partial class LeasesGenerator
             break;
       }
 
+      if (!string.IsNullOrEmpty(scopeOrSchema) && !IsValidResourceSegment(scopeOrSchema))
+      {
+         diagnostics.Report(InvalidResourceSegmentDiagnosticId, location, scopeOrSchema, catalogTypeName);
+         return;
+      }
+
+      if (!string.IsNullOrEmpty(keyOrTable) && !IsValidResourceSegment(keyOrTable))
+      {
+         diagnostics.Report(InvalidResourceSegmentDiagnosticId, location, keyOrTable, catalogTypeName);
+         return;
+      }
+
+      if (kind == LeaseEntryKind.Table && (scopeOrSchema.Length + 1 + keyOrTable.Length) > MaxResourceSegmentLength)
+      {
+         diagnostics.Report(InvalidResourceSegmentDiagnosticId, location, $"{scopeOrSchema}.{keyOrTable}", catalogTypeName);
+         return;
+      }
+
       entries.Add(new LeaseEntrySpec(kind, memberName, scopeOrSchema, keyOrTable, maxConcurrency, ttlSeconds, timeoutSeconds, retryIntervalMs));
+   }
+
+   private static bool TryReserveGeneratedMembers(
+      LeaseEntryKind kind,
+      string memberName,
+      HashSet<string> seenGeneratedMembers,
+      out string collidingMember)
+   {
+      switch (kind)
+      {
+         case LeaseEntryKind.Table:
+         {
+            var rowMethod = $"{memberName}Row";
+
+            if (!seenGeneratedMembers.Add(memberName))
+            {
+               collidingMember = memberName;
+               return false;
+            }
+
+            if (!seenGeneratedMembers.Add(rowMethod))
+            {
+               collidingMember = rowMethod;
+               return false;
+            }
+
+            collidingMember = string.Empty;
+            return true;
+         }
+
+         case LeaseEntryKind.LeaderElection:
+         {
+            var leaseProp = $"{memberName}Lease";
+            var factoryMethod = $"Create{memberName}Election";
+
+            if (!seenGeneratedMembers.Add(leaseProp))
+            {
+               collidingMember = leaseProp;
+               return false;
+            }
+
+            if (!seenGeneratedMembers.Add(factoryMethod))
+            {
+               collidingMember = factoryMethod;
+               return false;
+            }
+
+            collidingMember = string.Empty;
+            return true;
+         }
+
+         default:
+         {
+            if (!seenGeneratedMembers.Add(memberName))
+            {
+               collidingMember = memberName;
+               return false;
+            }
+
+            collidingMember = string.Empty;
+            return true;
+         }
+      }
+   }
+
+   private static bool IsValidResourceSegment(string segment)
+   {
+      if (string.IsNullOrWhiteSpace(segment) || segment.Length > MaxResourceSegmentLength)
+      {
+         return false;
+      }
+
+      for (var i = 0; i < segment.Length; i++)
+      {
+         var ch = segment[i];
+
+         if (ch < 0x20 || ch == 0x7F || ch == ':')
+         {
+            return false;
+         }
+      }
+
+      return true;
    }
 
    private static bool IsPartial(TypeDeclarationSyntax syntax)
@@ -290,6 +474,12 @@ public sealed partial class LeasesGenerator
          Accessibility.ProtectedAndInternal => "private protected ",
          _ => "internal "
       });
+
+      if (typeSymbol.TypeKind == TypeKind.Interface)
+      {
+         sb.Append("partial interface");
+         return sb.ToString();
+      }
 
       if (typeSymbol.TypeKind == TypeKind.Struct)
       {

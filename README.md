@@ -152,7 +152,7 @@ For every `[LeaseCatalog]` partial class (including nested partial types) it gen
 - `[TableLease]` - `static LeaseDescriptor` for the table plus `<Name>Row(string rowId)` for row-level locks.
 - `[TenantLease]` and `[PartitionLease]` - typed `<Name>(string tenantId)` and `<Name>(int partitionId)` factories.
 - `[LeaderElectionLease]` - `<Name>Lease` descriptor plus `Create<Name>Election(ILeaseManager, string?)`.
-- Compile-time diagnostics **`BSKLSE001`-`BSKLSE005`** catching non-partial catalogs or enclosing types, invalid C# member names, duplicate members, invalid semaphore concurrency (`< 1`), and invalid durations/timeouts.
+- Compile-time diagnostics **`BSKLSE001`-`BSKLSE007`** catching non-partial catalogs or enclosing types, invalid C# member names or reserved keywords, duplicate or colliding generated members, invalid semaphore concurrency (`< 1`), invalid durations/timeouts, invalid resource segments (`:` / control chars / > 256 chars), and unsupported `file`-local catalog types.
 
 ---
 
@@ -162,11 +162,11 @@ For every `[LeaseCatalog]` partial class (including nested partial types) it gen
 | :--- | :--- | :--- | :--- |
 | **`InMemoryLeaseStore`** | Single-binary services, tests, local L1 | `~134 ns` (`0 B`), CPU-sharded | Process memory + binary snapshot export/restore |
 | **`SqliteLeaseStore`** | Single-node daemons, edge boxes, crash-safe dev | `~26.9 us` (`:memory:`), WAL file | Local SQLite WAL (`WITHOUT ROWID`, `BEGIN IMMEDIATE`) |
-| **`PostgreSqlLeaseStore`** | Stateless multi-node clusters on PostgreSQL | 1-RTT pipelined `NpgsqlBatch` CTEs | Durable or `UNLOGGED` PostgreSQL tables + monotonic fencing |
-| **`PostgresAdvisoryLeaseStore`** | Session-bound locks auto-released on TCP drop | Native `pg_try_advisory_lock` | Held for live PostgreSQL session lifetime |
-| **`PostgresListenNotifyBus`** | Instant wakeups on PostgreSQL stores | Sub-millisecond `LISTEN`/`NOTIFY` | Ref-counted waiters, zero leaked subscriptions |
-| **`SqlServerLeaseStore`** | Enterprise clusters on SQL Server / Azure SQL | 1-RTT atomic T-SQL batch | Fail-closed `sp_getapplock` transaction serialization |
-| **`SqlServerAppLockLeaseStore`** | Session-bound locks auto-released on disconnect | Native session `sp_getapplock` | Held for live SQL Server connection lifetime |
+| **`PostgreSqlLeaseStore`** | Stateless multi-node clusters on PostgreSQL | 1-RTT pipelined `NpgsqlBatch` CTEs | Durable fencing table + durable or `UNLOGGED` holders table, server `clock_timestamp()` |
+| **`PostgresAdvisoryLeaseStore`** | Session-bound locks auto-released on TCP drop | Native `pg_try_advisory_lock` | Held for live PostgreSQL session + `SEQUENCE` monotonic fencing |
+| **`PostgresListenNotifyBus`** | Instant wakeups on PostgreSQL stores | Sub-millisecond `LISTEN`/`NOTIFY` | Lock-guarded ref-counted waiters, automatic reconnect |
+| **`SqlServerLeaseStore`** | Enterprise clusters on SQL Server / Azure SQL | 1-RTT atomic T-SQL batch | Fail-closed `sp_getapplock`, SHA-256 clustered keys, binary collation, `SYSUTCDATETIME()` |
+| **`SqlServerAppLockLeaseStore`** | Session-bound locks auto-released on disconnect | Native session `sp_getapplock` | Held for live SQL Server connection + `SEQUENCE` monotonic fencing |
 | **`RaftLeaseStore`** | Zero-database HA clusters needing consensus | Raft leader quorum commit | `Beskar.Networking.Raft` replicated state machine + snapshots |
 | **`MqttLeaseCoordinator` / `MqttLeaseStore`** | Edge/IoT & microservice clusters on `Beskar.Mqtt` | `~37.9 us` (Memory transport) | MQTT v5.0 binary RPC + zero-polling release broadcasts |
 | **`MqttLeaseNotificationBus`** | Zero-polling wakeups over any SQL store | `~1.4 ms` handoff over SQLite | `Beskar.Mqtt` v5.0 push bus decoupling DB polling |
@@ -177,8 +177,8 @@ For every `[LeaseCatalog]` partial class (including nested partial types) it gen
 ## Enterprise Safety Guarantees
 
 - **Strict monotonic fencing tokens**: Every acquisition, upgrade, and downgrade advances a per-resource 64-bit counter persisted atomically in every durable store; `FencingGuard.TryAccept` and `TryAdvanceStrict` reject stale zombie operations deterministically.
-- **Hard-expiry safety margin**: `ILeaseHandle.LostToken` cancels before TTL expiration by `ExpirySafetyMargin` (default `2s`), giving critical sections a clean abort window before another node can legally acquire the lock.
-- **Writer-fair Reader-Writer locking**: When an exclusive writer waits on a read-locked resource, incoming readers queue behind the writer to eliminate writer starvation; single-reader `UpgradeToWriteAsync` and `DowngradeToReadAsync` advance fencing tokens atomically without dropping ownership.
+- **Hard-expiry safety margin**: `ILeaseHandle.LostToken` fires deterministically at TTL expiration (even with `AutoRenew = false`) and can cancel early via `ExpirySafetyMargin` (defaults to `TimeSpan.Zero`; configurable e.g. `2s`) to give critical sections a clean abort window before another node can legally acquire the lock.
+- **Writer-fair Reader-Writer locking**: In `InMemoryLeaseStore`, when an exclusive writer waits on a read-locked resource, incoming readers queue behind the writer to eliminate writer starvation (`RaftLeaseStateMachine` disables local pending-writer tracking to guarantee strict leader/follower determinism); single-reader `UpgradeToWriteAsync` and `DowngradeToReadAsync` advance fencing tokens atomically without dropping ownership.
 - **Deadlock-free multi-resource locking**: `AcquireAllAsync` deduplicates and sorts resources canonically (`LeaseResource.CompareTo`) before acquiring sequentially, rolling back all acquired handles on any failure or cancellation.
 - **Fail-closed storage & validation**: `LeaseValidation` rejects invalid keys, owners, TTLs, and oversized metadata before network roundtrips; SQL adapters validate schema/table identifiers strictly against injection and fail closed if transaction lock acquisition returns an error; `InMemoryLeaseStore` bounds tracked keys via `MaxTrackedResources` and restores binary snapshots atomically all-or-nothing.
 

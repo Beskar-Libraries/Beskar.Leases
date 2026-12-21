@@ -56,7 +56,8 @@ internal readonly struct SequenceArray<T> : IEquatable<SequenceArray<T>>, IReadO
       }
    }
 
-   public IEnumerator<T> GetEnumerator() => ((IEnumerable<T>)_items).GetEnumerator();
+   public IEnumerator<T> GetEnumerator()
+      => ((IEnumerable<T>)(_items.IsDefault ? ImmutableArray<T>.Empty : _items)).GetEnumerator();
 
    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
 }

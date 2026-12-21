@@ -4,9 +4,9 @@
 
 ## Architecture
 
-- **`RaftLeaseStateMachine`** (`IRaftStateMachine`): Deterministically applies compact binary commands (`RaftLeaseWireProtocol`) onto an internal `InMemoryLeaseStore` using leader-supplied timestamps so all replicas converge to identical state and strictly monotonic fencing tokens.
-- **Fail-closed snapshot compaction**: `TakeSnapshotAsync` exports a compact binary snapshot and `RestoreSnapshotAsync` validates and restores it atomically, throwing on corrupted snapshot payloads rather than silently applying partial state.
-- **`RaftLeaseStore`** (`IWaitableLeaseStore`): Validates requests fail-fast via `LeaseValidation`, proposes mutations to the local `RaftNode` (returning `LeaseErrorCode.NotLeader` if contacted on a follower), and serves read inspections directly from the replicated state machine.
+- **`RaftLeaseStateMachine`** (`IRaftStateMachine`): Deterministically applies compact binary commands (`RaftLeaseWireProtocol`) onto an internal `InMemoryLeaseStore` (with local pending-writer tracking disabled) using monotonic replicated leader timestamps so all replicas converge to identical state and strictly monotonic fencing tokens.
+- **Fail-closed snapshot compaction**: `TakeSnapshotAsync` exports a compact versioned `BSLR` binary snapshot anchored at the monotonic replicated timestamp (never local wall clocks), and `RestoreSnapshotAsync` validates and restores it atomically, throwing on corrupted snapshot payloads rather than silently applying partial state.
+- **`RaftLeaseStore`** (`IWaitableLeaseStore`): Validates requests fail-fast via `LeaseValidation`, proposes mutations to the local `RaftNode` (returning `LeaseErrorCode.NotLeader` if contacted on a follower), and serves read inspections (`InspectAsync`, `ListActiveAsync`, `ListByOwnerAsync`) from the local applied state machine without a quorum read barrier.
 
 ## Usage
 

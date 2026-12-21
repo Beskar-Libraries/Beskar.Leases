@@ -6,7 +6,7 @@
 
 - **`WITHOUT ROWID` schema** with `BEGIN IMMEDIATE` write transactions preventing lock-upgrade deadlocks under concurrent processes.
 - **Persistent monotonic fencing tokens** stored in a dedicated counter table so tokens never regress across process restarts.
-- **WAL mode + busy timeout** enabled by default (`SqliteLeaseStoreOptions.ForFile(...)`).
+- **WAL mode + `PRAGMA synchronous = FULL` + busy timeout** enabled by default (`SqliteLeaseStoreOptions.ForFile(...)`) for power-loss durability of fencing-token watermarks (`FullSynchronousWal = false` opts into `PRAGMA synchronous = NORMAL` if relaxed durability is acceptable).
 - **Full primitive parity**: exclusive locks, reader-writer locks with atomic upgrade/downgrade, counting semaphores, inspection, owner listing, force revocation, and bulk owner eviction.
 
 ## Configuration

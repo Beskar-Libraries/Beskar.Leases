@@ -25,6 +25,7 @@ public static class AuditLeaseBuilderExtensions
          var options = new LeaseAuditOptions();
          configure?.Invoke(options);
          options.Validate();
+         var snapshot = options.Clone();
 
          return builder.AddObserver(sp =>
          {
@@ -35,12 +36,12 @@ public static class AuditLeaseBuilderExtensions
                   + "Pass an IAuditRecorder instance to UseBeskarAudit(IAuditRecorder, ...) when using LeaseManager.CreateBuilder().");
             }
 
-            return new AuditLeaseObserver(sp.GetRequiredService<IAuditRecorder>(), options);
+            return new AuditLeaseObserver(sp.GetRequiredService<IAuditRecorder>(), snapshot);
          });
       }
 
       /// <summary>
-      /// Registers an <see cref="AuditLeaseObserver"/> writing directly to the supplied <paramref name="auditRecorder"/>.
+      /// Registers an owned <see cref="AuditLeaseObserver"/> writing directly to the supplied <paramref name="auditRecorder"/>.
       /// </summary>
       public LeaseBuilder UseBeskarAudit(
          IAuditRecorder auditRecorder,
@@ -53,7 +54,7 @@ public static class AuditLeaseBuilderExtensions
          configure?.Invoke(options);
          options.Validate();
 
-         return builder.AddObserver(new AuditLeaseObserver(auditRecorder, options));
+         return builder.AddObserver(new AuditLeaseObserver(auditRecorder, options), ownsObserver: true);
       }
 
       /// <summary>
@@ -65,7 +66,7 @@ public static class AuditLeaseBuilderExtensions
          ArgumentNullException.ThrowIfNull(builder);
          ArgumentNullException.ThrowIfNull(observer);
 
-         return builder.AddObserver(observer);
+         return builder.AddObserver(observer, ownsObserver: false);
       }
    }
 
@@ -82,11 +83,12 @@ public static class AuditLeaseBuilderExtensions
          var options = new LeaseAuditOptions();
          configure?.Invoke(options);
          options.Validate();
+         var snapshot = options.Clone();
 
-         services.Replace(ServiceDescriptor.Singleton(options));
+         services.Replace(ServiceDescriptor.Singleton(snapshot));
          services.Replace(ServiceDescriptor.Singleton(sp => new AuditLeaseObserver(
             sp.GetRequiredService<IAuditRecorder>(),
-            options)));
+            snapshot)));
          services.TryAddEnumerable(ServiceDescriptor.Singleton<ILeaseObserver, AuditLeaseObserver>(
             sp => sp.GetRequiredService<AuditLeaseObserver>()));
 

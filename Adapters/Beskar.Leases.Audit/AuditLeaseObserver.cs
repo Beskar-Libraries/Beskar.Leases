@@ -12,13 +12,15 @@ namespace Beskar.Leases.Audit;
 /// <summary>
 /// Non-blocking <see cref="ILeaseObserver"/> bridging <c>Beskar.Leases</c> lifecycle, revocation,
 /// leadership failover, and mode-transition events into a tamper-evident <see cref="IAuditRecorder"/>
-/// pipeline via a bounded FIFO channel with deterministic <see cref="FlushAsync"/> and graceful shutdown draining.
+/// pipeline via a bounded dispatch queue with a reserved critical-event overflow channel, deterministic <see cref="FlushAsync"/>, and graceful shutdown draining.
 /// </summary>
 public sealed class AuditLeaseObserver : ILeaseObserver, IAsyncDisposable, IDisposable
 {
    private readonly IAuditRecorder _auditRecorder;
    private readonly LeaseAuditOptions _options;
    private readonly Channel<LeaseAuditWorkItem> _channel;
+   private readonly Channel<LeaseAuditWorkItem> _criticalChannel;
+   private readonly SemaphoreSlim _itemAvailable = new(0);
    private readonly Task _drainTask;
    private long _totalRecorded;
    private long _totalDropped;
@@ -32,11 +34,20 @@ public sealed class AuditLeaseObserver : ILeaseObserver, IAsyncDisposable, IDisp
    {
       ArgumentNullException.ThrowIfNull(auditRecorder);
 
-      _options = options ?? new LeaseAuditOptions();
-      _options.Validate();
+      var snapshot = (options ?? new LeaseAuditOptions()).Clone();
+      snapshot.Validate();
 
+      _options = snapshot;
       _auditRecorder = auditRecorder;
+
       _channel = Channel.CreateBounded<LeaseAuditWorkItem>(new BoundedChannelOptions(_options.MaxQueuedEvents)
+      {
+         SingleReader = true,
+         SingleWriter = false,
+         FullMode = BoundedChannelFullMode.Wait
+      });
+
+      _criticalChannel = Channel.CreateBounded<LeaseAuditWorkItem>(new BoundedChannelOptions(_options.MaxQueuedCriticalEvents)
       {
          SingleReader = true,
          SingleWriter = false,
@@ -96,9 +107,29 @@ public sealed class AuditLeaseObserver : ILeaseObserver, IAsyncDisposable, IDisp
          scopeId = _options.ScopeId;
       }
 
-      if (!_channel.Writer.TryWrite(new LeaseAuditWorkItem(leaseEvent, actorId, scopeId, FlushBarrier: null)))
+      var workItem = new LeaseAuditWorkItem(leaseEvent, actorId, scopeId, FlushBarrier: null);
+
+      if (_channel.Writer.TryWrite(workItem)
+          || (IsCriticalEvent(leaseEvent.Kind) && _criticalChannel.Writer.TryWrite(workItem)))
       {
-         Interlocked.Increment(ref _totalDropped);
+         _itemAvailable.Release();
+         return;
+      }
+
+      if (Volatile.Read(ref _disposed) != 0)
+      {
+         return;
+      }
+
+      Interlocked.Increment(ref _totalDropped);
+
+      try
+      {
+         _options.OnEventDropped?.Invoke(leaseEvent);
+      }
+      catch
+      {
+         // ignored
       }
    }
 
@@ -120,6 +151,7 @@ public sealed class AuditLeaseObserver : ILeaseObserver, IAsyncDisposable, IDisp
       try
       {
          await _channel.Writer.WriteAsync(item, ct).ConfigureAwait(false);
+         _itemAvailable.Release();
       }
       catch (ChannelClosedException)
       {
@@ -133,19 +165,31 @@ public sealed class AuditLeaseObserver : ILeaseObserver, IAsyncDisposable, IDisp
    /// <inheritdoc />
    public async ValueTask DisposeAsync()
    {
-      if (Interlocked.Exchange(ref _disposed, 1) != 0)
+      if (Interlocked.Exchange(ref _disposed, 1) == 0)
       {
-         await _drainTask.ConfigureAwait(false);
-         return;
+         _criticalChannel.Writer.TryComplete();
+         _channel.Writer.TryComplete();
+         _itemAvailable.Release();
       }
 
-      _channel.Writer.TryComplete();
       await _drainTask.ConfigureAwait(false);
    }
 
    /// <inheritdoc />
    public void Dispose()
-      => DisposeAsync().AsTask().GetAwaiter().GetResult();
+   {
+      if (Interlocked.Exchange(ref _disposed, 1) == 0)
+      {
+         _criticalChannel.Writer.TryComplete();
+         _channel.Writer.TryComplete();
+         _itemAvailable.Release();
+      }
+
+      _drainTask.GetAwaiter().GetResult();
+   }
+
+   private static bool IsCriticalEvent(LeaseEventKind kind)
+      => kind is LeaseEventKind.ForceRevoked or LeaseEventKind.OwnerRevoked;
 
    private bool ShouldAudit(in LeaseEvent leaseEvent)
    {
@@ -182,15 +226,56 @@ public sealed class AuditLeaseObserver : ILeaseObserver, IAsyncDisposable, IDisp
 
    private async Task DrainLoopAsync()
    {
-      await foreach (var item in _channel.Reader.ReadAllAsync(CancellationToken.None).ConfigureAwait(false))
+      while (true)
       {
-         if (item.FlushBarrier is not null)
+         while (_criticalChannel.Reader.TryRead(out var criticalItem))
          {
-            item.FlushBarrier.TrySetResult();
+            await DispatchSingleAsync(criticalItem).ConfigureAwait(false);
+         }
+
+         if (_channel.Reader.TryRead(out var item))
+         {
+            if (item.FlushBarrier is not null)
+            {
+               while (_criticalChannel.Reader.TryRead(out var criticalBeforeFlush))
+               {
+                  await DispatchSingleAsync(criticalBeforeFlush).ConfigureAwait(false);
+               }
+
+               item.FlushBarrier.TrySetResult();
+               continue;
+            }
+
+            await DispatchSingleAsync(item).ConfigureAwait(false);
             continue;
          }
 
-         await DispatchSingleAsync(item).ConfigureAwait(false);
+         if (Volatile.Read(ref _disposed) != 0)
+         {
+            if (_criticalChannel.Reader.TryRead(out var finalCritical))
+            {
+               await DispatchSingleAsync(finalCritical).ConfigureAwait(false);
+               continue;
+            }
+
+            if (_channel.Reader.TryRead(out var finalItem))
+            {
+               if (finalItem.FlushBarrier is not null)
+               {
+                  finalItem.FlushBarrier.TrySetResult();
+               }
+               else
+               {
+                  await DispatchSingleAsync(finalItem).ConfigureAwait(false);
+               }
+
+               continue;
+            }
+
+            return;
+         }
+
+         await _itemAvailable.WaitAsync(CancellationToken.None).ConfigureAwait(false);
       }
    }
 
@@ -306,7 +391,9 @@ public sealed class AuditLeaseObserver : ILeaseObserver, IAsyncDisposable, IDisp
          LeaseEventKind.OwnerRevoked => (
             "lease.owner_revoked",
             _options.RevocationSeverity,
-            string.Create(CultureInfo.InvariantCulture, $"Bulk-revoked lease on '{targetId}' during owner eviction.")),
+            !string.IsNullOrWhiteSpace(evt.TargetOwnerId)
+               ? string.Create(CultureInfo.InvariantCulture, $"Bulk-revoked lease on '{targetId}' during eviction of owner '{evt.TargetOwnerId}'.")
+               : string.Create(CultureInfo.InvariantCulture, $"Bulk-revoked lease on '{targetId}' during owner eviction.")),
 
          LeaseEventKind.LeaderElected => (
             "lease.leader.elected",
@@ -351,6 +438,11 @@ public sealed class AuditLeaseObserver : ILeaseObserver, IAsyncDisposable, IDisp
       fields.Add("ownerId", evt.OwnerId ?? string.Empty);
       fields.Add("fencingToken", evt.FencingToken.Value);
       fields.Add("occurredAtUtc", evt.TimestampUtc);
+
+      if (!string.IsNullOrWhiteSpace(evt.TargetOwnerId))
+      {
+         fields.Add("targetOwnerId", evt.TargetOwnerId);
+      }
 
       if (evt.Duration > TimeSpan.Zero)
       {

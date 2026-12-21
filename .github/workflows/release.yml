@@ -28,6 +28,34 @@ jobs:
     name: Build, Pack & Publish
     runs-on: ubuntu-latest
 
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: beskar
+          POSTGRES_PASSWORD: BeskarTestPassword1!
+          POSTGRES_DB: beskar_leases_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U beskar -d beskar_leases_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      sqlserver:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: Y
+          MSSQL_SA_PASSWORD: BeskarTestPassword1!
+          MSSQL_PID: Express
+        ports:
+          - 1433:1433
+        options: >-
+          --health-cmd "(/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P BeskarTestPassword1! -C -Q 'SELECT 1' || /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P BeskarTestPassword1! -Q 'SELECT 1')"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 12
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -47,6 +75,9 @@ jobs:
       - name: Run tests
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_tests }}
         shell: bash
+        env:
+          BESKAR_TEST_PG_CONN: "Host=127.0.0.1;Port=5432;Database=beskar_leases_test;Username=beskar;Password=BeskarTestPassword1!"
+          BESKAR_TEST_SQLSERVER_CONN: "Server=127.0.0.1,1433;Database=master;User Id=sa;Password=BeskarTestPassword1!;TrustServerCertificate=True;Encrypt=False"
         run: |
           if grep -qiE '<Project[^>]*Test[^>]*\.csproj' Beskar.Leases.slnx; then
             dotnet test --solution Beskar.Leases.slnx --configuration Release --no-build

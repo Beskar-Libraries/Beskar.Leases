@@ -4,9 +4,10 @@
 
 ## 1. Durable Fencing-Token Store (`PostgreSqlLeaseStore`)
 
-- **Single-roundtrip (`1-RTT`) pipelined `NpgsqlBatch`**: Acquires, upgrades, and downgrades acquire a transaction-scoped `pg_advisory_xact_lock(hashtextextended(...))` and execute atomic CTEs inside one network round-trip.
-- **Optional `UNLOGGED` tables**: Set `UseUnloggedTables = true` to skip PostgreSQL WAL fsyncs for ephemeral high-throughput locks while keeping full transactional atomicity and monotonic fencing tokens.
-- **Strict identifier validation**: `SchemaName` and `TablePrefix` are validated strictly against SQL injection when precompiling `PostgreSqlLeaseSql`.
+- **Single-roundtrip (`1-RTT`) pipelined `NpgsqlBatch`**: Acquires, upgrades, and downgrades serialize via PostgreSQL's disjoint two-integer `pg_advisory_xact_lock(classId, objId)` derived from SHA-256 over `(SchemaName, TablePrefix, Resource)` and execute atomic CTEs inside one network round-trip.
+- **Authoritative server clock**: Lease expiration and timestamps default to PostgreSQL's `clock_timestamp()` to eliminate multi-node clock skew (`UseClientClock = true` opts into client `TimeProvider` for single-process deterministic testing).
+- **Optional `UNLOGGED` holders table**: Set `UseUnloggedTables = true` to mark the active-holders table `UNLOGGED` for high-throughput ephemeral locks; the fencing-watermark table is always created WAL-logged so fencing tokens never regress after a PostgreSQL crash.
+- **Strict identifier validation**: `SchemaName` (1..48 chars) and `TablePrefix` (1..44 chars, keeping generated index names within PostgreSQL's 63-byte `NAMEDATALEN` limit) are validated strictly against SQL injection when precompiling `PostgreSqlLeaseSql`.
 
 ```csharp
 using Beskar.Leases.Execution;
@@ -29,7 +30,7 @@ Shared `NpgsqlDataSource` overloads are also provided for both `UsePostgreSqlSto
 
 ## 2. Native Session Advisory Locks (`PostgresAdvisoryLeaseStore`)
 
-For exclusive and shared reader locks whose lifetime should bind strictly to a live PostgreSQL TCP session (automatically released by PostgreSQL if the worker crashes or loses network connectivity):
+For exclusive and shared reader locks whose lifetime should bind strictly to a live PostgreSQL TCP session (automatically released by PostgreSQL if the worker crashes or loses network connectivity), with collision-resistant SHA-256 advisory lock keys, per-connection serialization, and cluster-wide monotonic fencing tokens backed by a PostgreSQL `SEQUENCE` (`FenceSequence` / `CreateSequenceSql`):
 
 ```csharp
 await using var manager = LeaseManager.CreateBuilder()

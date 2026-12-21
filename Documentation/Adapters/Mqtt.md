@@ -49,6 +49,7 @@ await using var manager = LeaseManager.CreateBuilder()
 
 ## Validation & Safety
 
-- `MqttLeaseOptions` strictly rejects empty topics, wildcard characters (`#`, `+`), null characters, and non-positive timeouts.
-- `MqttLeaseNotificationBus` serializes startup with a `SemaphoreSlim` gate and tracks per-resource waiters using ref-counted entries so cancelled/timed-out waits never leak memory.
-- `MqttLeaseStore` validates every request locally with `LeaseValidation` before publishing an RPC frame.
+- `MqttLeaseOptions` strictly rejects empty topics, wildcard characters (`#`, `+`), control characters (`< 0x20`, `0x7F`), prefixes missing a trailing `'/'`, and non-positive timeouts.
+- `MqttLeaseCoordinator` enforces that `ResponseTopic` stays strictly under `ReplyTopicPrefix`, deduplicates QoS 1 redeliveries of `OpAcquire` idempotently across Exclusive, Read, and Semaphore modes, guards `StartAsync` against duplicate subscriptions, and accepts a custom `ILeaseStore` backend via its second constructor overload.
+- `MqttLeaseNotificationBus` serializes startup with a `SemaphoreSlim` gate and guards per-resource ref-counted waiters under a lock so cancelled/timed-out waits never race or leak memory.
+- `MqttLeaseStore` validates every request locally with `LeaseValidation` before publishing an RPC frame and translates transport failures into `LeaseErrorCode.StoreUnavailable`.

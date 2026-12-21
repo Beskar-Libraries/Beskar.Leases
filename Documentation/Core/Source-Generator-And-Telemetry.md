@@ -40,10 +40,12 @@ Every generated `LeaseDescriptor` pairs directly with `LeaseDescriptorExtensions
 | ID | Severity | Meaning |
 | :--- | :--- | :--- |
 | `BSKLSE001` | Error | `[LeaseCatalog]` class (or an enclosing type) is not declared `partial`. |
-| `BSKLSE002` | Error | Lease member name is empty or not a valid C# identifier. |
-| `BSKLSE003` | Error | Duplicate lease member name declared on the same catalog. |
+| `BSKLSE002` | Error | Lease member name is empty, not a valid C# identifier, or a C# reserved keyword. |
+| `BSKLSE003` | Error | Duplicate or colliding generated lease member name (including `RegisteredLeases`, catalog type name, `<Name>Row`, `<Name>Lease`, or `Create<Name>Election`). |
 | `BSKLSE004` | Error | `[SemaphoreLease]` specifies `MaxConcurrency < 1`. |
 | `BSKLSE005` | Error | Negative or non-positive TTL, acquire timeout, lease duration, or retry interval. |
+| `BSKLSE006` | Error | Resource segment (`Prefix`, `Schema`, `Table`, or `Stream`) exceeds 256 characters or contains `:` or control characters. |
+| `BSKLSE007` | Error | `[LeaseCatalog]` class (or an enclosing type) uses the `file` modifier, which cannot span generated partial source files. |
 
 ## OpenTelemetry Metrics (`LeaseMetrics`)
 

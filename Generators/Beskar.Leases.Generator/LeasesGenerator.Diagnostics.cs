@@ -11,6 +11,8 @@ public sealed partial class LeasesGenerator
    internal const string DuplicateMemberDiagnosticId = "BSKLSE003";
    internal const string InvalidConcurrencyDiagnosticId = "BSKLSE004";
    internal const string InvalidDurationDiagnosticId = "BSKLSE005";
+   internal const string InvalidResourceSegmentDiagnosticId = "BSKLSE006";
+   internal const string FileLocalNotSupportedDiagnosticId = "BSKLSE007";
 
    private static readonly DiagnosticDescriptor NotPartialRule = new(
       NotPartialDiagnosticId,
@@ -52,12 +54,30 @@ public sealed partial class LeasesGenerator
       DiagnosticSeverity.Error,
       isEnabledByDefault: true);
 
+   private static readonly DiagnosticDescriptor InvalidResourceSegmentRule = new(
+      InvalidResourceSegmentDiagnosticId,
+      "Invalid lease resource segment",
+      "Lease resource segment '{0}' on '{1}' must be 1 to 256 characters and must not contain ':' or control characters",
+      "Beskar.Leases",
+      DiagnosticSeverity.Error,
+      isEnabledByDefault: true);
+
+   private static readonly DiagnosticDescriptor FileLocalNotSupportedRule = new(
+      FileLocalNotSupportedDiagnosticId,
+      "File-local lease catalog is not supported",
+      "Class '{0}' annotated with [LeaseCatalog] (and any enclosing types) cannot use the 'file' modifier because generated members are emitted in a separate source file",
+      "Beskar.Leases",
+      DiagnosticSeverity.Error,
+      isEnabledByDefault: true);
+
    private static readonly Dictionary<string, DiagnosticDescriptor> DiagnosticDescriptors = new(StringComparer.Ordinal)
    {
       [NotPartialDiagnosticId] = NotPartialRule,
       [InvalidNameDiagnosticId] = InvalidNameRule,
       [DuplicateMemberDiagnosticId] = DuplicateMemberRule,
       [InvalidConcurrencyDiagnosticId] = InvalidConcurrencyRule,
-      [InvalidDurationDiagnosticId] = InvalidDurationRule
+      [InvalidDurationDiagnosticId] = InvalidDurationRule,
+      [InvalidResourceSegmentDiagnosticId] = InvalidResourceSegmentRule,
+      [FileLocalNotSupportedDiagnosticId] = FileLocalNotSupportedRule
    };
 }
