@@ -1,0 +1,169 @@
+using System.Collections.Concurrent;
+using Beskar.Leases.Contracts.Interfaces;
+using Beskar.Leases.Contracts.Primitives;
+using Beskar.Mqtt.Common.Builders.Publishing;
+using Beskar.Mqtt.Common.Builders.Subscribing;
+using Beskar.Mqtt.Common.Interfaces;
+using Beskar.Mqtt.Protocol.Enums;
+
+namespace Beskar.Leases.Mqtt;
+
+/// <summary>
+/// Cross-node <see cref="ILeaseNotificationBus"/> built on <c>Beskar.Mqtt</c> v5 that eliminates
+/// database polling by broadcasting lightweight release notifications to waiting cluster nodes.
+/// </summary>
+public sealed class MqttLeaseNotificationBus : ILeaseNotificationBus
+{
+   private readonly IMqttClient _client;
+   private readonly MqttLeaseOptions _options;
+   private readonly TimeProvider _timeProvider;
+   private readonly ConcurrentDictionary<string, MqttReleaseWaiterEntry> _waiters = new(StringComparer.Ordinal);
+   private readonly SemaphoreSlim _startGate = new(1, 1);
+   private IDisposable? _receiveSub;
+   private volatile bool _started;
+   private int _disposed;
+
+   /// <summary>Initializes a new <see cref="MqttLeaseNotificationBus"/>.</summary>
+   public MqttLeaseNotificationBus(
+      IMqttClient client,
+      MqttLeaseOptions? options = null,
+      TimeProvider? timeProvider = null)
+   {
+      ArgumentNullException.ThrowIfNull(client);
+
+      var resolved = options ?? new MqttLeaseOptions();
+      resolved.Validate();
+
+      _client = client;
+      _options = resolved;
+      _timeProvider = timeProvider ?? TimeProvider.System;
+   }
+
+   internal int PendingWaiterCount => _waiters.Count;
+
+   /// <summary>Subscribes the underlying MQTT client to release notification topics.</summary>
+   public async ValueTask StartAsync(CancellationToken ct = default)
+   {
+      if (_started || Volatile.Read(ref _disposed) != 0)
+      {
+         return;
+      }
+
+      await _startGate.WaitAsync(ct).ConfigureAwait(false);
+
+      try
+      {
+         if (_started || Volatile.Read(ref _disposed) != 0)
+         {
+            return;
+         }
+
+         _receiveSub = _client.AddMessageReceiveHandler((ctx, _) =>
+         {
+            var topic = ctx.Message.Topic;
+
+            if (topic.StartsWith(_options.ReleaseTopicPrefix, StringComparison.Ordinal)
+               && _waiters.TryRemove(topic, out var entry))
+            {
+               entry.Signal.TrySetResult(true);
+            }
+
+            return ValueTask.CompletedTask;
+         });
+
+         try
+         {
+            await _client.SubscribeAsync(SubscribeOptions.Create()
+               .WithTopicFilter($"{_options.ReleaseTopicPrefix}#", QualityOfServiceType.AtMostOnce)
+               .Build(), ct).ConfigureAwait(false);
+
+            _started = true;
+         }
+         catch
+         {
+            _receiveSub.Dispose();
+            _receiveSub = null;
+            throw;
+         }
+      }
+      finally
+      {
+         _startGate.Release();
+      }
+   }
+
+   /// <inheritdoc />
+   public async ValueTask PublishReleasedAsync(LeaseResource resource, CancellationToken ct = default)
+   {
+      if (Volatile.Read(ref _disposed) != 0)
+      {
+         return;
+      }
+
+      var topic = MqttLeaseWireProtocol.BuildReleaseTopic(_options.ReleaseTopicPrefix, resource);
+      var pub = PublishOptions.Create()
+         .WithTopic(topic)
+         .WithPayload(ReadOnlyMemory<byte>.Empty)
+         .WithQualityOfService(QualityOfServiceType.AtMostOnce)
+         .Build();
+
+      await _client.PublishAsync(pub, ct).ConfigureAwait(false);
+   }
+
+   /// <inheritdoc />
+   public async ValueTask<bool> WaitForReleaseAsync(LeaseResource resource, TimeSpan timeout, CancellationToken ct = default)
+   {
+      if (Volatile.Read(ref _disposed) != 0 || timeout <= TimeSpan.Zero)
+      {
+         return false;
+      }
+
+      if (!_started)
+      {
+         await StartAsync(ct).ConfigureAwait(false);
+      }
+
+      var topic = MqttLeaseWireProtocol.BuildReleaseTopic(_options.ReleaseTopicPrefix, resource);
+      var entry = _waiters.GetOrAdd(topic, static _ => new MqttReleaseWaiterEntry());
+      Interlocked.Increment(ref entry.ActiveWaiters);
+
+      try
+      {
+         return await entry.Signal.Task.WaitAsync(timeout, _timeProvider, ct).ConfigureAwait(false);
+      }
+      catch (TimeoutException)
+      {
+         return false;
+      }
+      finally
+      {
+         if (Interlocked.Decrement(ref entry.ActiveWaiters) == 0)
+         {
+            _waiters.TryRemove(new KeyValuePair<string, MqttReleaseWaiterEntry>(topic, entry));
+         }
+      }
+   }
+
+   /// <inheritdoc />
+   public ValueTask DisposeAsync()
+   {
+      if (Interlocked.Exchange(ref _disposed, 1) != 0)
+      {
+         return ValueTask.CompletedTask;
+      }
+
+      _receiveSub?.Dispose();
+      _receiveSub = null;
+
+      foreach (var pair in _waiters)
+      {
+         if (_waiters.TryRemove(pair.Key, out var entry))
+         {
+            entry.Signal.TrySetResult(false);
+         }
+      }
+
+      _startGate.Dispose();
+      return ValueTask.CompletedTask;
+   }
+}
