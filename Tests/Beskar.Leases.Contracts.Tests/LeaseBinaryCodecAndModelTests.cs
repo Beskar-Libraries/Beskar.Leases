@@ -122,6 +122,44 @@ public sealed class LeaseBinaryCodecAndModelTests
    }
 
    [Test]
+   [Arguments("", "k")]
+   [Arguments("s", "")]
+   [Arguments("a:b", "c")]
+   [Arguments("a", "b:c")]
+   [Arguments("bad\nscope", "k")]
+   [Arguments("scope", "bad\0key")]
+   public async Task TryReadResourceRejectsInvalidSegments(string scope, string key)
+   {
+      var payload = EncodeRawResource((byte)LeaseResourceKind.Custom, scope, key);
+      var (ok, _, _) = DecodeResource(payload);
+
+      await Assert.That(ok).IsFalse();
+   }
+
+   [Test]
+   [Arguments(0L, true)]
+   [Arguments(639000000000000000L, true)]
+   [Arguments(-1L, false)]
+   [Arguments(long.MinValue, false)]
+   [Arguments(long.MaxValue, false)]
+   public async Task TryReadUtcDateTimeOffsetValidatesTickBounds(long ticks, bool expectedOk)
+   {
+      var bytes = BitConverter.GetBytes(ticks);
+      var reader = new ByteReader(bytes);
+      var ok = LeaseBinaryCodec.TryReadUtcDateTimeOffset(ref reader, out var parsed);
+
+      await Assert.That(ok).IsEqualTo(expectedOk);
+
+      if (expectedOk)
+      {
+         await Assert.That(parsed.UtcTicks).IsEqualTo(ticks);
+      }
+
+      var shortReader = new ByteReader(bytes.AsSpan(0, 4));
+      await Assert.That(LeaseBinaryCodec.TryReadUtcDateTimeOffset(ref shortReader, out _)).IsFalse();
+   }
+
+   [Test]
    [Arguments(LeaseMode.Exclusive, "Exclusive")]
    [Arguments(LeaseMode.Read, "Read")]
    [Arguments(LeaseMode.Semaphore, "Semaphore")]

@@ -1,4 +1,3 @@
-using System.Globalization;
 using Beskar.Leases.Contracts.Enums;
 using Beskar.Leases.Contracts.Interfaces;
 using Beskar.Leases.Contracts.Models;
@@ -439,7 +438,8 @@ public sealed class LeaseManagerTests
       await g.DisposeAsync();
       await e.DisposeAsync();
       await s.DisposeAsync();
-      await Assert.That(g.LeaseId.StartsWith("ext-node:", StringComparison.Ordinal)).IsTrue();
-      await Assert.That(int.Parse(g.LeaseId.Split(':')[1], CultureInfo.InvariantCulture)).IsGreaterThan(0);
+      await Assert.That(g.LeaseId.Length).IsEqualTo(32);
+      await Assert.That(g.LeaseId).IsNotEqualTo(e.LeaseId);
+      await Assert.That(e.LeaseId).IsNotEqualTo(s.LeaseId);
    }
 }

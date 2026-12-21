@@ -174,4 +174,24 @@ public sealed class LeaseResourceTests
       await Assert.That(def.Equals(default)).IsTrue();
       await Assert.That(hash32).IsEqualTo(default(LeaseResource).GetHashCode());
    }
+
+   [Test]
+   public async Task ComputeSha256IsDeterministicSeparatesBoundarySplitsAndHandlesLargeKeys()
+   {
+      var left = LeaseResource.Custom("a:b", "c");
+      var right = LeaseResource.Custom("a", "b:c");
+      var large = LeaseResource.Custom(new string('s', 256), new string('k', 256));
+
+      var leftHash = left.ComputeSha256();
+      var rightHash = right.ComputeSha256();
+      var largeHexA = large.ComputeSha256Hex();
+      var largeHexB = large.ComputeSha256Hex();
+
+      await Assert.That(leftHash.Length).IsEqualTo(32);
+      await Assert.That(leftHash.SequenceEqual(rightHash)).IsFalse();
+      await Assert.That(left.ComputeSha256Hex()).IsNotEqualTo(right.ComputeSha256Hex());
+      await Assert.That(largeHexA.Length).IsEqualTo(64);
+      await Assert.That(largeHexA).IsEqualTo(largeHexB);
+      await Assert.That(() => left.ComputeSha256(new byte[16])).Throws<ArgumentException>();
+   }
 }

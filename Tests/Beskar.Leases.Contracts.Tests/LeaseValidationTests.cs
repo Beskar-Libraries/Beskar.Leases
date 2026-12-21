@@ -82,6 +82,41 @@ public sealed class LeaseValidationTests
    }
 
    [Test]
+   [Arguments("a:b", "c")]
+   [Arguments("a", "b:c")]
+   [Arguments(":", "key")]
+   [Arguments("scope", ":")]
+   public async Task ValidateResourceRejectsColonsInScopeAndKey(string scope, string key)
+   {
+      var validation = LeaseValidation.ValidateResource(new LeaseResource(LeaseResourceKind.Custom, scope, key));
+
+      await Assert.That(validation.Failed).IsTrue();
+      await Assert.That(validation.Error.Code).IsEqualTo(LeaseErrorCode.InvalidResource);
+   }
+
+   [Test]
+   [Arguments(long.MinValue, false)]
+   [Arguments(-1L, false)]
+   [Arguments(0L, true)]
+   [Arguments(3155378975999999999L, true)]
+   [Arguments(3155378976000000000L, false)]
+   [Arguments(long.MaxValue, false)]
+   public async Task IsValidUtcTicksEnforcesDateTimeOffsetBounds(long ticks, bool expected)
+   {
+      await Assert.That(LeaseValidation.IsValidUtcTicks(ticks)).IsEqualTo(expected);
+   }
+
+   [Test]
+   [Arguments((byte)0, true)]
+   [Arguments((byte)12, true)]
+   [Arguments((byte)13, false)]
+   [Arguments((byte)255, false)]
+   public async Task IsValidErrorCodeEnforcesDefinedEnumRange(byte rawCode, bool expected)
+   {
+      await Assert.That(LeaseValidation.IsValidErrorCode(rawCode)).IsEqualTo(expected);
+   }
+
+   [Test]
    [Arguments(null)]
    [Arguments("")]
    [Arguments("   ")]

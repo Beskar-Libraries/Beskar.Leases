@@ -15,7 +15,7 @@ public sealed class LeasesGeneratorRuntimeTests
       var guid = Guid.Parse("11111111-2222-3333-4444-555555555555");
 
       await Assert.That(FullFeatureLeases.RegisteredLeases.Count).IsEqualTo(7);
-      await Assert.That(FullFeatureLeases.NightlySync.Resource.ToCanonicalKey()).IsEqualTo("Global:global:gen:NightlySync");
+      await Assert.That(FullFeatureLeases.NightlySync.Resource.ToCanonicalKey()).IsEqualTo("Global:global:gen.NightlySync");
       await Assert.That(FullFeatureLeases.NightlySync.DefaultTtl).IsEqualTo(TimeSpan.FromSeconds(45));
       await Assert.That(FullFeatureLeases.NightlySync.DefaultAcquireTimeout).IsEqualTo(TimeSpan.FromSeconds(3));
       await Assert.That(FullFeatureLeases.Order("abc").Resource.ToCanonicalKey()).IsEqualTo("Entity:gen.Order:abc");
@@ -26,9 +26,9 @@ public sealed class LeasesGeneratorRuntimeTests
       await Assert.That(FullFeatureLeases.OrdersTableRow("row-5").Resource.ToCanonicalKey()).IsEqualTo("TableRow:sales.orders:row-5");
       await Assert.That(FullFeatureLeases.ApiWorkers.DefaultMode).IsEqualTo(LeaseMode.Semaphore);
       await Assert.That(FullFeatureLeases.ApiWorkers.MaxConcurrency).IsEqualTo(3);
-      await Assert.That(FullFeatureLeases.Quota("acme").Resource.ToCanonicalKey()).IsEqualTo("Tenant:acme:gen:Quota");
-      await Assert.That(FullFeatureLeases.Events(4).Resource.ToCanonicalKey()).IsEqualTo("Partition:gen:order-events:4");
-      await Assert.That(FullFeatureLeases.SchedulerLease.Resource.ToCanonicalKey()).IsEqualTo("Global:global:gen:leader:Scheduler");
+      await Assert.That(FullFeatureLeases.Quota("acme").Resource.ToCanonicalKey()).IsEqualTo("Tenant:acme:gen.Quota");
+      await Assert.That(FullFeatureLeases.Events(4).Resource.ToCanonicalKey()).IsEqualTo("Partition:gen.order-events:4");
+      await Assert.That(FullFeatureLeases.SchedulerLease.Resource.ToCanonicalKey()).IsEqualTo("Global:global:gen.leader.Scheduler");
    }
 
    [Test]
@@ -79,7 +79,7 @@ public sealed class LeasesGeneratorRuntimeTests
    public async Task NestedCatalogGeneratesValidStaticMembersInsideEnclosingType()
    {
       await Assert.That(NestedCatalogHost.InnerLeases.RegisteredLeases.Count).IsEqualTo(2);
-      await Assert.That(NestedCatalogHost.InnerLeases.SyncJob.Resource.ToCanonicalKey()).IsEqualTo("Global:global:nested:SyncJob");
+      await Assert.That(NestedCatalogHost.InnerLeases.SyncJob.Resource.ToCanonicalKey()).IsEqualTo("Global:global:nested.SyncJob");
       await Assert.That(NestedCatalogHost.InnerLeases.Document("doc-9").Resource.ToCanonicalKey()).IsEqualTo("Entity:nested.Document:doc-9");
       await Assert.That(NestedCatalogHost.InnerLeases.Document("doc-9").DefaultTtl).IsNull();
    }
