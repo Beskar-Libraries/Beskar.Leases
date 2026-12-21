@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+   <PropertyGroup>
+      <Title>Beskar.Leases.PostgreSql</Title>
+      <Description>PostgreSQL cluster adapter for Beskar.Leases featuring single-roundtrip atomic CTE durable/UNLOGGED tables, session-bound advisory locks, and zero-polling LISTEN/NOTIFY release wakeups.</Description>
+      <IsPackable>true</IsPackable>
+      <GenerateDocumentationFile>true</GenerateDocumentationFile>
+      <IsAotCompatible>true</IsAotCompatible>
+      <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+   </PropertyGroup>
+
+   <ItemGroup>
+      <ProjectReference Include="..\..\Core\Beskar.Leases.Contracts\Beskar.Leases.Contracts.csproj" />
+      <ProjectReference Include="..\..\Core\Beskar.Leases\Beskar.Leases.csproj" />
+   </ItemGroup>
+
+   <ItemGroup>
+      <PackageReference Include="Beskar.Memory" />
+      <PackageReference Include="Npgsql" />
+   </ItemGroup>
+
+   <ItemGroup>
+      <InternalsVisibleTo Include="Beskar.Leases.PostgreSql.Tests" />
+   </ItemGroup>
+
+</Project>

@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+   <PropertyGroup>
+      <Title>Beskar.Leases.Mqtt</Title>
+      <Description>Beskar.Mqtt v5.0 distributed lease coordinator, remote lease store, and zero-polling cross-node release wakeup notification bus for Beskar.Leases.</Description>
+      <IsPackable>true</IsPackable>
+      <GenerateDocumentationFile>true</GenerateDocumentationFile>
+      <IsAotCompatible>true</IsAotCompatible>
+      <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+   </PropertyGroup>
+
+   <ItemGroup>
+      <ProjectReference Include="..\..\Core\Beskar.Leases.Contracts\Beskar.Leases.Contracts.csproj" />
+      <ProjectReference Include="..\..\Core\Beskar.Leases\Beskar.Leases.csproj" />
+   </ItemGroup>
+
+   <ItemGroup>
+      <PackageReference Include="Beskar.Memory" />
+      <PackageReference Include="Beskar.Mqtt.Client" />
+      <PackageReference Include="Beskar.Mqtt.Common" />
+      <PackageReference Include="Beskar.Mqtt.Protocol" />
+   </ItemGroup>
+
+   <ItemGroup>
+      <InternalsVisibleTo Include="Beskar.Leases.Mqtt.Tests" />
+   </ItemGroup>
+
+</Project>

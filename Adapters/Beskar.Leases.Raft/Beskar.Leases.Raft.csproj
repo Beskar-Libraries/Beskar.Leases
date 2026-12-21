@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+   <PropertyGroup>
+      <Title>Beskar.Leases.Raft</Title>
+      <Description>Linearizable Raft consensus state machine and replicated lease store adapter for Beskar.Leases built on Beskar.Networking.Raft.</Description>
+      <IsPackable>true</IsPackable>
+      <GenerateDocumentationFile>true</GenerateDocumentationFile>
+      <IsAotCompatible>true</IsAotCompatible>
+      <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+   </PropertyGroup>
+
+   <ItemGroup>
+      <ProjectReference Include="..\..\Core\Beskar.Leases.Contracts\Beskar.Leases.Contracts.csproj" />
+      <ProjectReference Include="..\..\Core\Beskar.Leases\Beskar.Leases.csproj" />
+   </ItemGroup>
+
+   <ItemGroup>
+      <PackageReference Include="Beskar.Memory" />
+      <PackageReference Include="Beskar.Networking.Raft" />
+   </ItemGroup>
+
+   <ItemGroup>
+      <InternalsVisibleTo Include="Beskar.Leases.Raft.Tests" />
+   </ItemGroup>
+
+</Project>

@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+   <PropertyGroup>
+      <Title>Beskar.Leases.SqlServer</Title>
+      <Description>SQL Server cluster adapter for Beskar.Leases featuring single-roundtrip atomic T-SQL batches serialized via transaction-scoped sp_getapplock and native session-scoped application locks.</Description>
+      <IsPackable>true</IsPackable>
+      <GenerateDocumentationFile>true</GenerateDocumentationFile>
+   </PropertyGroup>
+
+   <ItemGroup>
+      <ProjectReference Include="..\..\Core\Beskar.Leases.Contracts\Beskar.Leases.Contracts.csproj" />
+      <ProjectReference Include="..\..\Core\Beskar.Leases\Beskar.Leases.csproj" />
+   </ItemGroup>
+
+   <ItemGroup>
+      <PackageReference Include="Beskar.Memory" />
+      <PackageReference Include="Microsoft.Data.SqlClient" />
+   </ItemGroup>
+
+   <ItemGroup>
+      <InternalsVisibleTo Include="Beskar.Leases.SqlServer.Tests" />
+   </ItemGroup>
+
+</Project>

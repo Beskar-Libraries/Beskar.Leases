@@ -1,0 +1,43 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+   <PropertyGroup>
+      <Title>Beskar.Leases</Title>
+      <Description>Zero-allocation, NativeAOT-ready distributed locking, monotonic fencing tokens, writer-fair reader-writer leases with upgrade/downgrade, counting semaphores, async-flow re-entrancy, deadlock-free multi-locks, cluster barriers, leader election, and bundled Roslyn source generator.</Description>
+      <IsPackable>true</IsPackable>
+      <GenerateDocumentationFile>true</GenerateDocumentationFile>
+      <IsAotCompatible>true</IsAotCompatible>
+      <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+      <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+   </PropertyGroup>
+
+   <ItemGroup>
+      <ProjectReference Include="..\Beskar.Leases.Contracts\Beskar.Leases.Contracts.csproj" />
+      <ProjectReference Include="..\..\Generators\Beskar.Leases.Generator\Beskar.Leases.Generator.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+   </ItemGroup>
+
+   <ItemGroup>
+      <PackageReference Include="Beskar.Memory" />
+      <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
+   </ItemGroup>
+
+   <ItemGroup>
+      <InternalsVisibleTo Include="Beskar.Leases.Tests" />
+      <InternalsVisibleTo Include="Beskar.Leases.Sqlite" />
+      <InternalsVisibleTo Include="Beskar.Leases.PostgreSql" />
+      <InternalsVisibleTo Include="Beskar.Leases.SqlServer" />
+      <InternalsVisibleTo Include="Beskar.Leases.Raft" />
+      <InternalsVisibleTo Include="Beskar.Leases.Mqtt" />
+      <InternalsVisibleTo Include="Beskar.Leases.Audit" />
+   </ItemGroup>
+
+   <PropertyGroup>
+      <TargetsForTfmSpecificContentInPackage>$(TargetsForTfmSpecificContentInPackage);PackAnalyzer</TargetsForTfmSpecificContentInPackage>
+   </PropertyGroup>
+
+   <Target Name="PackAnalyzer">
+      <ItemGroup>
+         <TfmSpecificPackageFile Include="..\..\Generators\Beskar.Leases.Generator\bin\$(Configuration)\netstandard2.0\Beskar.Leases.Generator.dll" PackagePath="analyzers/dotnet/cs" />
+      </ItemGroup>
+   </Target>
+
+</Project>

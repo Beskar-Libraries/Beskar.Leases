@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+   <PropertyGroup>
+      <Title>Beskar.Leases.Contracts</Title>
+      <Description>Zero-reflection contracts, allocation-free resource identifiers, monotonic fencing tokens, enums, attributes, models, and interfaces for Beskar.Leases.</Description>
+      <IsPackable>true</IsPackable>
+      <GenerateDocumentationFile>true</GenerateDocumentationFile>
+      <IsAotCompatible>true</IsAotCompatible>
+      <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+      <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+   </PropertyGroup>
+
+   <ItemGroup>
+      <PackageReference Include="Beskar.Memory" />
+      <PackageReference Include="Beskar.Memory.Code.EnumGenerator" PrivateAssets="analyzers;build;buildTransitive" />
+   </ItemGroup>
+
+   <ItemGroup>
+      <InternalsVisibleTo Include="Beskar.Leases" />
+      <InternalsVisibleTo Include="Beskar.Leases.Contracts.Tests" />
+      <InternalsVisibleTo Include="Beskar.Leases.Tests" />
+   </ItemGroup>
+
+</Project>
