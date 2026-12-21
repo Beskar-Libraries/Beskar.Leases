@@ -27,16 +27,16 @@ public static class LeaseValidation
          return new(LeaseError.InvalidResource("Lease resource kind is invalid."));
       }
 
-      if (string.IsNullOrWhiteSpace(resource.Scope) || resource.Scope.Length > MaxSegmentLength || HasControlChars(resource.Scope))
+      if (string.IsNullOrWhiteSpace(resource.Scope) || resource.Scope.Length > MaxSegmentLength || HasInvalidResourceChars(resource.Scope))
       {
          return new(LeaseError.InvalidResource(
-            $"Lease resource scope must be non-empty, control-free, and at most {MaxSegmentLength.ToString(CultureInfo.InvariantCulture)} characters."));
+            $"Lease resource scope must be non-empty, control-free, colon-free, and at most {MaxSegmentLength.ToString(CultureInfo.InvariantCulture)} characters."));
       }
 
-      if (string.IsNullOrWhiteSpace(resource.Key) || resource.Key.Length > MaxSegmentLength || HasControlChars(resource.Key))
+      if (string.IsNullOrWhiteSpace(resource.Key) || resource.Key.Length > MaxSegmentLength || HasInvalidResourceChars(resource.Key))
       {
          return new(LeaseError.InvalidResource(
-            $"Lease resource key must be non-empty, control-free, and at most {MaxSegmentLength.ToString(CultureInfo.InvariantCulture)} characters."));
+            $"Lease resource key must be non-empty, control-free, colon-free, and at most {MaxSegmentLength.ToString(CultureInfo.InvariantCulture)} characters."));
       }
 
       return new();
@@ -125,6 +125,29 @@ public static class LeaseValidation
       }
 
       return ValidateMetadata(metadata);
+   }
+
+   /// <summary>Returns <see langword="true"/> when <paramref name="ticks"/> lies within valid <see cref="DateTimeOffset"/> UTC bounds.</summary>
+   public static bool IsValidUtcTicks(long ticks)
+      => ticks >= DateTimeOffset.MinValue.UtcTicks && ticks <= DateTimeOffset.MaxValue.UtcTicks;
+
+   /// <summary>Returns <see langword="true"/> when <paramref name="rawCode"/> maps to a defined <see cref="LeaseErrorCode"/>.</summary>
+   public static bool IsValidErrorCode(byte rawCode)
+      => rawCode <= (byte)LeaseErrorCode.InvalidModeTransition;
+
+   private static bool HasInvalidResourceChars(ReadOnlySpan<char> text)
+   {
+      for (var i = 0; i < text.Length; i++)
+      {
+         var ch = text[i];
+
+         if (ch < 0x20 || ch == 0x7F || ch == ':')
+         {
+            return true;
+         }
+      }
+
+      return false;
    }
 
    private static bool HasControlChars(ReadOnlySpan<char> text)

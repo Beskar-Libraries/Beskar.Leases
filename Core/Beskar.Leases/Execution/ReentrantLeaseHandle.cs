@@ -48,7 +48,15 @@ internal sealed class ReentrantLeaseHandle : ILeaseHandle
       => _entry.RootHandle.UpgradeToWriteAsync(ttl, ct);
 
    public ValueTask<Result<FencingToken, LeaseError>> DowngradeToReadAsync(TimeSpan? ttl = null, CancellationToken ct = default)
-      => _entry.RootHandle.DowngradeToReadAsync(ttl, ct);
+   {
+      if (Volatile.Read(ref _entry.ReferenceCount) > 1)
+      {
+         return ValueTask.FromResult<Result<FencingToken, LeaseError>>(
+            new(LeaseError.InvalidModeTransition("Cannot downgrade a re-entrant exclusive lease while nested scopes are still active.")));
+      }
+
+      return _entry.RootHandle.DowngradeToReadAsync(ttl, ct);
+   }
 
    public async ValueTask<VoidResult<LeaseError>> ReleaseAsync(CancellationToken ct = default)
    {
@@ -62,7 +70,15 @@ internal sealed class ReentrantLeaseHandle : ILeaseHandle
       if (remaining == 0)
       {
          _onReleaseRef(_entry.RootHandle.Resource, _entry);
-         return await _entry.RootHandle.ReleaseAsync(ct).ConfigureAwait(false);
+
+         try
+         {
+            return await _entry.RootHandle.ReleaseAsync(ct).ConfigureAwait(false);
+         }
+         finally
+         {
+            await _entry.RootHandle.DisposeAsync().ConfigureAwait(false);
+         }
       }
 
       return new();

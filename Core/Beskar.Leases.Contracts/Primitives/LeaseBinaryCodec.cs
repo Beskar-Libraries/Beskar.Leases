@@ -88,7 +88,36 @@ public static class LeaseBinaryCodec
          return false;
       }
 
-      resource = new LeaseResource((LeaseResourceKind)rawKind, scope, key);
+      var candidate = new LeaseResource((LeaseResourceKind)rawKind, scope, key);
+
+      if (LeaseValidation.ValidateResource(candidate).Failed)
+      {
+         resource = default;
+         return false;
+      }
+
+      resource = candidate;
+      return true;
+   }
+
+   /// <summary>Attempts to read a UTC <see cref="DateTimeOffset"/> tick value with strict range validation.</summary>
+   public static bool TryReadUtcDateTimeOffset(ref ByteReader reader, out DateTimeOffset value)
+   {
+      if (reader.BytesRemaining < 8)
+      {
+         value = default;
+         return false;
+      }
+
+      var ticks = reader.ReadLittleEndian<long>();
+
+      if (!LeaseValidation.IsValidUtcTicks(ticks))
+      {
+         value = default;
+         return false;
+      }
+
+      value = new DateTimeOffset(ticks, TimeSpan.Zero);
       return true;
    }
 }

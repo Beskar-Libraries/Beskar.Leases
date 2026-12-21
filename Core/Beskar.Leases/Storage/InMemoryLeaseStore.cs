@@ -21,10 +21,15 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
    private const uint SnapshotMagic = 0x534C5342u;
    private const byte SnapshotVersion = 1;
 
+   private const int MinEncodedResourceEntryBytes = 21;
+   private const int MinEncodedHolderEntryBytes = 41;
+   private const int MaxInitialListCapacity = 1024;
+
    private readonly InMemoryLeaseShard[] _shards;
    private readonly int _shardMask;
    private readonly int _maxTrackedResources;
    private readonly TimeProvider _timeProvider;
+   private readonly bool _trackPendingWriters;
    private int _trackedResourceCount;
    private int _disposed;
 
@@ -32,6 +37,14 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
    public InMemoryLeaseStore(
       InMemoryLeaseStoreOptions? options = null,
       TimeProvider? timeProvider = null)
+      : this(options, timeProvider, trackPendingWriters: true)
+   {
+   }
+
+   internal InMemoryLeaseStore(
+      InMemoryLeaseStoreOptions? options,
+      TimeProvider? timeProvider,
+      bool trackPendingWriters)
    {
       var resolved = options ?? new InMemoryLeaseStoreOptions();
       var clamped = Math.Clamp(resolved.ShardCount, 1, 128);
@@ -47,6 +60,7 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
       _shardMask = shardCount - 1;
       _maxTrackedResources = Math.Max(0, resolved.MaxTrackedResources);
       _timeProvider = timeProvider ?? TimeProvider.System;
+      _trackPendingWriters = trackPendingWriters;
    }
 
    /// <summary>Gets the current number of distinct resources tracked across all shards.</summary>
@@ -104,6 +118,11 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
          return new(LeaseError.StoreDisposed());
       }
 
+      if (!LeaseValidation.IsValidUtcTicks(nowUtcTicks))
+      {
+         return new(LeaseError.CorruptedData("Timestamp ticks are outside valid UTC bounds."));
+      }
+
       var validation = LeaseValidation.ValidateAcquireParameters(
          request.Resource,
          request.Mode,
@@ -122,25 +141,49 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
       var effectiveMax = request.Mode == LeaseMode.Semaphore ? request.MaxConcurrency : 1;
       var expiresAtTicks = AddTicksSaturating(nowUtcTicks, request.Ttl.Ticks);
 
+      if (_maxTrackedResources > 0 && Volatile.Read(ref _trackedResourceCount) >= _maxTrackedResources)
+      {
+         ReclaimIdleResourcesAcrossShards(nowUtcTicks);
+      }
+
       lock (shard.Gate)
       {
          if (!shard.Resources.TryGetValue(request.Resource, out var state))
          {
             if (_maxTrackedResources > 0 && Volatile.Read(ref _trackedResourceCount) >= _maxTrackedResources)
             {
+               ReclaimIdleResourcesInShardLocked(shard, nowUtcTicks);
+            }
+
+            if (_maxTrackedResources > 0 && Volatile.Read(ref _trackedResourceCount) >= _maxTrackedResources)
+            {
                return new(LeaseError.StoreUnavailable("In-memory lease store reached MaxTrackedResources capacity."));
             }
 
-            state = new InMemoryResourceState();
+            state = new InMemoryResourceState
+            {
+               LastFencingToken = shard.EvictedFencingFloor
+            };
+
             shard.Resources[request.Resource] = state;
             Interlocked.Increment(ref _trackedResourceCount);
          }
 
          PruneExpiredLocked(state, nowUtcTicks);
 
+         if (HasActiveLeaseIdLocked(state, request.LeaseId))
+         {
+            return new(LeaseError.AlreadyHeld(request.Resource));
+         }
+
          if (!CanAcquireLocked(state, request.Mode, effectiveMax))
          {
             return new(LeaseError.AlreadyHeld(request.Resource));
+         }
+
+         if (state.LastFencingToken == ulong.MaxValue)
+         {
+            return new(LeaseError.StoreUnavailable("Fencing token counter reached maximum 64-bit value."));
          }
 
          var token = new FencingToken(++state.LastFencingToken);
@@ -171,6 +214,60 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
       }
    }
 
+   internal bool TryGetActiveGrant(
+      LeaseResource resource,
+      string leaseId,
+      string ownerId,
+      LeaseMode mode,
+      long nowUtcTicks,
+      out LeaseGrant grant)
+   {
+      if (Volatile.Read(ref _disposed) != 0 || !LeaseValidation.IsValidUtcTicks(nowUtcTicks))
+      {
+         grant = default;
+         return false;
+      }
+
+      var shard = GetShard(resource);
+
+      lock (shard.Gate)
+      {
+         if (!shard.Resources.TryGetValue(resource, out var state))
+         {
+            grant = default;
+            return false;
+         }
+
+         PruneExpiredLocked(state, nowUtcTicks);
+
+         for (var i = 0; i < state.Holders.Count; i++)
+         {
+            var holder = state.Holders[i];
+
+            if (string.Equals(holder.LeaseId, leaseId, StringComparison.Ordinal)
+               && string.Equals(holder.OwnerId, ownerId, StringComparison.Ordinal)
+               && holder.Mode == mode)
+            {
+               grant = new LeaseGrant(
+                  resource,
+                  holder.Mode,
+                  holder.OwnerId,
+                  holder.LeaseId,
+                  holder.FencingToken,
+                  new DateTimeOffset(holder.AcquiredAtUtcTicks, TimeSpan.Zero),
+                  new DateTimeOffset(holder.ExpiresAtUtcTicks, TimeSpan.Zero),
+                  state.Holders.Count,
+                  holder.MaxConcurrency);
+
+               return true;
+            }
+         }
+      }
+
+      grant = default;
+      return false;
+   }
+
    /// <inheritdoc />
    public ValueTask<Result<DateTimeOffset, LeaseError>> RenewAsync(
       LeaseResource resource,
@@ -194,6 +291,11 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
       if (Volatile.Read(ref _disposed) != 0)
       {
          return new(LeaseError.StoreDisposed());
+      }
+
+      if (!LeaseValidation.IsValidUtcTicks(nowUtcTicks))
+      {
+         return new(LeaseError.CorruptedData("Timestamp ticks are outside valid UTC bounds."));
       }
 
       var ttlValidation = LeaseValidation.ValidateTtl(ttl);
@@ -244,14 +346,24 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
 
    /// <summary>Synchronous allocation-free fast path for releasing a lease holder and waking waiting callers.</summary>
    public VoidResult<LeaseError> Release(LeaseResource resource, string leaseId, FencingToken fencingToken)
+      => ReleaseAt(resource, leaseId, fencingToken, _timeProvider.GetUtcNow().UtcTicks);
+
+   /// <summary>Deterministic timestamp release overload rejecting holders that already expired.</summary>
+   public VoidResult<LeaseError> ReleaseAt(LeaseResource resource, string leaseId, FencingToken fencingToken, long nowUtcTicks)
    {
       if (Volatile.Read(ref _disposed) != 0)
       {
          return new(LeaseError.StoreDisposed());
       }
 
+      if (!LeaseValidation.IsValidUtcTicks(nowUtcTicks))
+      {
+         return new(LeaseError.CorruptedData("Timestamp ticks are outside valid UTC bounds."));
+      }
+
       var shard = GetShard(resource);
       TaskCompletionSource<bool>? signal = null;
+      var removed = false;
 
       lock (shard.Gate)
       {
@@ -260,7 +372,9 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
             return new(LeaseError.LeaseLost(resource));
          }
 
-         var removed = false;
+         var beforePrune = state.Holders.Count;
+         PruneExpiredLocked(state, nowUtcTicks);
+         var prunedAny = state.Holders.Count < beforePrune;
 
          for (var i = 0; i < state.Holders.Count; i++)
          {
@@ -274,17 +388,15 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
             }
          }
 
-         if (!removed)
+         if (removed || prunedAny)
          {
-            return new(LeaseError.LeaseLost(resource));
+            signal = state.ReleaseSignal;
+            state.ReleaseSignal = null;
          }
-
-         signal = state.ReleaseSignal;
-         state.ReleaseSignal = null;
       }
 
       signal?.TrySetResult(true);
-      return new();
+      return removed ? new() : new(LeaseError.LeaseLost(resource));
    }
 
    /// <inheritdoc />
@@ -310,6 +422,11 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
       if (Volatile.Read(ref _disposed) != 0)
       {
          return new(LeaseError.StoreDisposed());
+      }
+
+      if (!LeaseValidation.IsValidUtcTicks(nowUtcTicks))
+      {
+         return new(LeaseError.CorruptedData("Timestamp ticks are outside valid UTC bounds."));
       }
 
       var ttlValidation = LeaseValidation.ValidateTtl(ttl);
@@ -347,6 +464,11 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
          if (state.Holders.Count > 1)
          {
             return new(LeaseError.UpgradeBlocked(resource));
+         }
+
+         if (state.LastFencingToken == ulong.MaxValue)
+         {
+            return new(LeaseError.StoreUnavailable("Fencing token counter reached maximum 64-bit value."));
          }
 
          var newToken = new FencingToken(++state.LastFencingToken);
@@ -404,6 +526,11 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
          return new(LeaseError.StoreDisposed());
       }
 
+      if (!LeaseValidation.IsValidUtcTicks(nowUtcTicks))
+      {
+         return new(LeaseError.CorruptedData("Timestamp ticks are outside valid UTC bounds."));
+      }
+
       var ttlValidation = LeaseValidation.ValidateTtl(ttl);
 
       if (ttlValidation.Failed)
@@ -436,6 +563,11 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
          if (holder.Mode != LeaseMode.Exclusive)
          {
             return new(LeaseError.InvalidModeTransition("Only active Exclusive leases can be downgraded to Read."));
+         }
+
+         if (state.LastFencingToken == ulong.MaxValue)
+         {
+            return new(LeaseError.StoreUnavailable("Fencing token counter reached maximum 64-bit value."));
          }
 
          var newToken = new FencingToken(++state.LastFencingToken);
@@ -483,12 +615,21 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
       return ValueTask.FromResult(ForceRevoke(resource, leaseId));
    }
 
-   /// <summary>Synchronous administrative break-glass revocation of one or all holders on <paramref name="resource"/>.</summary>
+   /// <summary>Synchronous administrative break-glass revocation of one or all active holders on <paramref name="resource"/>.</summary>
    public Result<int, LeaseError> ForceRevoke(LeaseResource resource, string? leaseId = null)
+      => ForceRevokeAt(resource, leaseId, _timeProvider.GetUtcNow().UtcTicks);
+
+   /// <summary>Deterministic timestamp force-revoke overload excluding already-expired holders from the revoked count.</summary>
+   public Result<int, LeaseError> ForceRevokeAt(LeaseResource resource, string? leaseId, long nowUtcTicks)
    {
       if (Volatile.Read(ref _disposed) != 0)
       {
          return new(LeaseError.StoreDisposed());
+      }
+
+      if (!LeaseValidation.IsValidUtcTicks(nowUtcTicks))
+      {
+         return new(LeaseError.CorruptedData("Timestamp ticks are outside valid UTC bounds."));
       }
 
       var shard = GetShard(resource);
@@ -501,6 +642,10 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
          {
             return new(0);
          }
+
+         var beforePrune = state.Holders.Count;
+         PruneExpiredLocked(state, nowUtcTicks);
+         var prunedAny = state.Holders.Count < beforePrune;
 
          if (string.IsNullOrEmpty(leaseId))
          {
@@ -519,7 +664,7 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
             }
          }
 
-         if (removed > 0)
+         if (removed > 0 || prunedAny)
          {
             signal = state.ReleaseSignal;
             state.ReleaseSignal = null;
@@ -539,12 +684,21 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
       return ValueTask.FromResult(RevokeByOwner(ownerId));
    }
 
-   /// <summary>Synchronous bulk owner eviction releasing all leases owned by <paramref name="ownerId"/>.</summary>
+   /// <summary>Synchronous bulk owner eviction releasing all active leases owned by <paramref name="ownerId"/>.</summary>
    public Result<IReadOnlyList<LeaseResource>, LeaseError> RevokeByOwner(string ownerId)
+      => RevokeByOwnerAt(ownerId, _timeProvider.GetUtcNow().UtcTicks);
+
+   /// <summary>Deterministic timestamp bulk owner eviction excluding already-expired holders.</summary>
+   public Result<IReadOnlyList<LeaseResource>, LeaseError> RevokeByOwnerAt(string ownerId, long nowUtcTicks)
    {
       if (Volatile.Read(ref _disposed) != 0)
       {
          return new(LeaseError.StoreDisposed());
+      }
+
+      if (!LeaseValidation.IsValidUtcTicks(nowUtcTicks))
+      {
+         return new(LeaseError.CorruptedData("Timestamp ticks are outside valid UTC bounds."));
       }
 
       var ownerValidation = LeaseValidation.ValidateOwnerId(ownerId);
@@ -566,6 +720,9 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
             foreach (var pair in shard.Resources)
             {
                var state = pair.Value;
+               var beforePrune = state.Holders.Count;
+               PruneExpiredLocked(state, nowUtcTicks);
+               var prunedAny = state.Holders.Count < beforePrune;
                var removedAny = false;
 
                for (var j = state.Holders.Count - 1; j >= 0; j--)
@@ -580,13 +737,13 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
                if (removedAny)
                {
                   affected.Add(pair.Key);
+               }
 
-                  if (state.ReleaseSignal is not null)
-                  {
-                     signals ??= [];
-                     signals.Add(state.ReleaseSignal);
-                     state.ReleaseSignal = null;
-                  }
+               if ((removedAny || prunedAny) && state.ReleaseSignal is not null)
+               {
+                  signals ??= [];
+                  signals.Add(state.ReleaseSignal);
+                  state.ReleaseSignal = null;
                }
             }
          }
@@ -751,6 +908,11 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
          return new(LeaseError.StoreDisposed());
       }
 
+      if (!LeaseValidation.IsValidUtcTicks(nowUtcTicks))
+      {
+         return new(LeaseError.CorruptedData("Timestamp ticks are outside valid UTC bounds."));
+      }
+
       var removed = 0;
       List<TaskCompletionSource<bool>>? signals = null;
 
@@ -760,8 +922,11 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
 
          lock (shard.Gate)
          {
-            foreach (var state in shard.Resources.Values)
+            List<LeaseResource>? toEvict = null;
+
+            foreach (var pair in shard.Resources)
             {
+               var state = pair.Value;
                var before = state.Holders.Count;
                PruneExpiredLocked(state, nowUtcTicks);
                var delta = before - state.Holders.Count;
@@ -775,6 +940,33 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
                      signals ??= [];
                      signals.Add(state.ReleaseSignal);
                      state.ReleaseSignal = null;
+                  }
+               }
+
+               if (_maxTrackedResources > 0
+                  && state.Holders.Count == 0
+                  && state.PendingWriters == 0
+                  && state.ReleaseSignal is null)
+               {
+                  toEvict ??= [];
+                  toEvict.Add(pair.Key);
+               }
+            }
+
+            if (toEvict is not null)
+            {
+               for (var j = 0; j < toEvict.Count; j++)
+               {
+                  var key = toEvict[j];
+
+                  if (shard.Resources.Remove(key, out var evicted))
+                  {
+                     if (evicted.LastFencingToken > shard.EvictedFencingFloor)
+                     {
+                        shard.EvictedFencingFloor = evicted.LastFencingToken;
+                     }
+
+                     Interlocked.Decrement(ref _trackedResourceCount);
                   }
                }
             }
@@ -834,7 +1026,7 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
             }
          }
 
-         if (requestedMode == LeaseMode.Exclusive)
+         if (_trackPendingWriters && requestedMode == LeaseMode.Exclusive)
          {
             state.PendingWriters++;
             registeredPendingWriter = true;
@@ -891,19 +1083,38 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
 
    /// <summary>Exports all resource fencing watermarks and active holders into a compact binary snapshot.</summary>
    public MemoryOwner<byte> ExportBinarySnapshot()
+      => ExportBinarySnapshotAt(_timeProvider.GetUtcNow().UtcTicks);
+
+   /// <summary>Deterministic timestamp snapshot export overload used by replicated state machines.</summary>
+   public MemoryOwner<byte> ExportBinarySnapshotAt(long nowUtcTicks)
    {
-      var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
-      var entries = new List<(LeaseResource Resource, ulong LastToken, List<InMemoryLeaseHolder> ActiveHolders)>();
-
-      for (var i = 0; i < _shards.Length; i++)
+      if (Volatile.Read(ref _disposed) != 0)
       {
-         var shard = _shards[i];
+         throw new ObjectDisposedException(nameof(InMemoryLeaseStore));
+      }
 
-         lock (shard.Gate)
+      var entries = new List<(LeaseResource Resource, ulong LastToken, List<InMemoryLeaseHolder> ActiveHolders)>();
+      var lockedCount = 0;
+
+      try
+      {
+         for (var i = 0; i < _shards.Length; i++)
          {
+            _shards[i].Gate.Enter();
+            lockedCount++;
+         }
+
+         for (var i = 0; i < _shards.Length; i++)
+         {
+            var shard = _shards[i];
+
             foreach (var pair in shard.Resources)
             {
-               PruneExpiredLocked(pair.Value, nowTicks);
+               if (LeaseValidation.IsValidUtcTicks(nowUtcTicks))
+               {
+                  PruneExpiredLocked(pair.Value, nowUtcTicks);
+               }
+
                var holdersCopy = new List<InMemoryLeaseHolder>(pair.Value.Holders.Count);
 
                for (var j = 0; j < pair.Value.Holders.Count; j++)
@@ -913,6 +1124,13 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
 
                entries.Add((pair.Key, pair.Value.LastFencingToken, holdersCopy));
             }
+         }
+      }
+      finally
+      {
+         for (var i = lockedCount - 1; i >= 0; i--)
+         {
+            _shards[i].Gate.Exit();
          }
       }
 
@@ -991,7 +1209,7 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
 
       var resourceCount = reader.ReadLittleEndian<int>();
 
-      if (resourceCount < 0 || resourceCount > reader.BytesRemaining)
+      if (resourceCount < 0 || resourceCount > reader.BytesRemaining / MinEncodedResourceEntryBytes)
       {
          return new(LeaseError.CorruptedData("Binary lease snapshot resource count is invalid."));
       }
@@ -1001,33 +1219,53 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
          return new(LeaseError.StoreUnavailable("Binary lease snapshot exceeds MaxTrackedResources capacity."));
       }
 
-      var parsedEntries = new List<(LeaseResource Resource, ulong LastToken, List<InMemoryLeaseHolder> Holders)>(resourceCount);
+      var parsedEntries = new List<(LeaseResource Resource, ulong LastToken, List<InMemoryLeaseHolder> Holders)>(
+         Math.Min(resourceCount, MaxInitialListCapacity));
+      var seenResources = new HashSet<LeaseResource>();
       var restoredHolders = 0;
 
       for (var i = 0; i < resourceCount; i++)
       {
          if (!LeaseBinaryCodec.TryReadResource(ref reader, out var resource) || reader.BytesRemaining < 12)
          {
-            return new(LeaseError.CorruptedData("Binary lease snapshot resource entry is truncated."));
+            return new(LeaseError.CorruptedData("Binary lease snapshot resource entry is invalid or truncated."));
+         }
+
+         if (!seenResources.Add(resource))
+         {
+            return new(LeaseError.CorruptedData("Binary lease snapshot contains duplicate resource entries."));
          }
 
          var lastToken = reader.ReadLittleEndian<ulong>();
          var holderCount = reader.ReadLittleEndian<int>();
 
-         if (holderCount < 0 || holderCount > reader.BytesRemaining)
+         if (holderCount < 0 || holderCount > reader.BytesRemaining / MinEncodedHolderEntryBytes)
          {
             return new(LeaseError.CorruptedData("Binary lease snapshot holder count is invalid."));
          }
 
-         var holders = new List<InMemoryLeaseHolder>(holderCount);
+         var holders = new List<InMemoryLeaseHolder>(Math.Min(holderCount, MaxInitialListCapacity));
+         var seenLeaseIds = new HashSet<string>(StringComparer.Ordinal);
+         LeaseMode expectedMode = 0;
+         var minSemaphoreCap = int.MaxValue;
 
          for (var j = 0; j < holderCount; j++)
          {
-            if (!LeaseBinaryCodec.TryReadUtf8String(ref reader, out var ownerId)
-               || !LeaseBinaryCodec.TryReadUtf8String(ref reader, out var leaseId)
+            if (!LeaseBinaryCodec.TryReadUtf8String(ref reader, out var ownerId, LeaseValidation.MaxIdentifierLength * 4)
+               || !LeaseBinaryCodec.TryReadUtf8String(ref reader, out var leaseId, LeaseValidation.MaxIdentifierLength * 4)
                || reader.BytesRemaining < 29)
             {
                return new(LeaseError.CorruptedData("Binary lease snapshot holder entry is truncated."));
+            }
+
+            if (LeaseValidation.ValidateOwnerId(ownerId).Failed || LeaseValidation.ValidateOwnerId(leaseId).Failed)
+            {
+               return new(LeaseError.CorruptedData("Binary lease snapshot holder contains invalid owner or lease identifier."));
+            }
+
+            if (!seenLeaseIds.Add(leaseId))
+            {
+               return new(LeaseError.CorruptedData("Binary lease snapshot contains duplicate lease identifiers for a resource."));
             }
 
             var rawMode = reader.ReadByte();
@@ -1037,29 +1275,76 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
                return new(LeaseError.CorruptedData("Binary lease snapshot contains an invalid lease mode."));
             }
 
+            var mode = (LeaseMode)rawMode;
             var fencing = new FencingToken(reader.ReadLittleEndian<ulong>());
             var acquiredTicks = reader.ReadLittleEndian<long>();
             var expiresTicks = reader.ReadLittleEndian<long>();
             var maxConc = reader.ReadLittleEndian<int>();
 
-            if (!LeaseBinaryCodec.TryReadUtf8String(ref reader, out var metadata))
+            if (!fencing.IsValid || fencing.Value > lastToken)
+            {
+               return new(LeaseError.CorruptedData("Binary lease snapshot contains an invalid or out-of-range fencing token."));
+            }
+
+            if (!LeaseValidation.IsValidUtcTicks(acquiredTicks) || !LeaseValidation.IsValidUtcTicks(expiresTicks))
+            {
+               return new(LeaseError.CorruptedData("Binary lease snapshot contains out-of-range UTC timestamp ticks."));
+            }
+
+            if (maxConc < 1)
+            {
+               return new(LeaseError.CorruptedData("Binary lease snapshot contains an invalid concurrency limit."));
+            }
+
+            if (!LeaseBinaryCodec.TryReadUtf8String(ref reader, out var metadata, LeaseValidation.MaxMetadataLength * 4))
             {
                return new(LeaseError.CorruptedData("Binary lease snapshot holder metadata is truncated."));
+            }
+
+            var normalizedMeta = string.IsNullOrEmpty(metadata) ? null : metadata;
+
+            if (LeaseValidation.ValidateMetadata(normalizedMeta).Failed)
+            {
+               return new(LeaseError.CorruptedData("Binary lease snapshot holder metadata exceeds maximum length."));
+            }
+
+            if (j == 0)
+            {
+               expectedMode = mode;
+            }
+            else if (mode != expectedMode)
+            {
+               return new(LeaseError.CorruptedData("Binary lease snapshot contains incompatible lease modes for a resource."));
+            }
+
+            if (mode == LeaseMode.Exclusive && j > 0)
+            {
+               return new(LeaseError.CorruptedData("Binary lease snapshot contains multiple Exclusive holders for a resource."));
+            }
+
+            if (mode == LeaseMode.Semaphore && maxConc < minSemaphoreCap)
+            {
+               minSemaphoreCap = maxConc;
             }
 
             holders.Add(new InMemoryLeaseHolder
             {
                OwnerId = ownerId,
                LeaseId = leaseId,
-               Mode = (LeaseMode)rawMode,
+               Mode = mode,
                FencingToken = fencing,
                AcquiredAtUtcTicks = acquiredTicks,
                ExpiresAtUtcTicks = expiresTicks,
-               MaxConcurrency = maxConc,
-               Metadata = string.IsNullOrEmpty(metadata) ? null : metadata
+               MaxConcurrency = mode == LeaseMode.Semaphore ? maxConc : 1,
+               Metadata = normalizedMeta
             });
 
             restoredHolders++;
+         }
+
+         if (expectedMode == LeaseMode.Semaphore && holders.Count > minSemaphoreCap)
+         {
+            return new(LeaseError.CorruptedData("Binary lease snapshot exceeds semaphore concurrency limit."));
          }
 
          parsedEntries.Add((resource, lastToken, holders));
@@ -1071,13 +1356,25 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
       }
 
       List<TaskCompletionSource<bool>>? pending = null;
+      var lockedCount = 0;
 
-      for (var i = 0; i < _shards.Length; i++)
+      try
       {
-         var shard = _shards[i];
-
-         lock (shard.Gate)
+         for (var i = 0; i < _shards.Length; i++)
          {
+            _shards[i].Gate.Enter();
+            lockedCount++;
+         }
+
+         if (Volatile.Read(ref _disposed) != 0)
+         {
+            return new(LeaseError.StoreDisposed());
+         }
+
+         for (var i = 0; i < _shards.Length; i++)
+         {
+            var shard = _shards[i];
+
             foreach (var existing in shard.Resources.Values)
             {
                if (existing.ReleaseSignal is not null)
@@ -1089,18 +1386,13 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
             }
 
             shard.Resources.Clear();
+            shard.EvictedFencingFloor = 0UL;
          }
-      }
 
-      var restoredResourceCount = 0;
-
-      for (var i = 0; i < parsedEntries.Count; i++)
-      {
-         var item = parsedEntries[i];
-         var shard = GetShard(item.Resource);
-
-         lock (shard.Gate)
+         for (var i = 0; i < parsedEntries.Count; i++)
          {
+            var item = parsedEntries[i];
+            var shard = GetShard(item.Resource);
             var state = new InMemoryResourceState { LastFencingToken = item.LastToken };
 
             for (var k = 0; k < item.Holders.Count; k++)
@@ -1108,16 +1400,18 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
                state.Holders.Add(item.Holders[k]);
             }
 
-            if (!shard.Resources.ContainsKey(item.Resource))
-            {
-               restoredResourceCount++;
-            }
-
             shard.Resources[item.Resource] = state;
          }
-      }
 
-      Volatile.Write(ref _trackedResourceCount, restoredResourceCount);
+         Volatile.Write(ref _trackedResourceCount, parsedEntries.Count);
+      }
+      finally
+      {
+         for (var i = lockedCount - 1; i >= 0; i--)
+         {
+            _shards[i].Gate.Exit();
+         }
+      }
 
       if (pending is not null)
       {
@@ -1157,6 +1451,7 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
             }
 
             shard.Resources.Clear();
+            shard.EvictedFencingFloor = 0UL;
          }
       }
 
@@ -1175,6 +1470,67 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
 
    private InMemoryLeaseShard GetShard(LeaseResource resource)
       => _shards[resource.GetHashCode() & _shardMask];
+
+   private void ReclaimIdleResourcesAcrossShards(long nowUtcTicks)
+   {
+      for (var i = 0; i < _shards.Length; i++)
+      {
+         var shard = _shards[i];
+
+         lock (shard.Gate)
+         {
+            ReclaimIdleResourcesInShardLocked(shard, nowUtcTicks);
+         }
+      }
+   }
+
+   private void ReclaimIdleResourcesInShardLocked(InMemoryLeaseShard shard, long nowUtcTicks)
+   {
+      List<LeaseResource>? toEvict = null;
+
+      foreach (var pair in shard.Resources)
+      {
+         var state = pair.Value;
+         PruneExpiredLocked(state, nowUtcTicks);
+
+         if (state.Holders.Count == 0 && state.PendingWriters == 0 && state.ReleaseSignal is null)
+         {
+            toEvict ??= [];
+            toEvict.Add(pair.Key);
+         }
+      }
+
+      if (toEvict is null)
+      {
+         return;
+      }
+
+      for (var i = 0; i < toEvict.Count; i++)
+      {
+         if (shard.Resources.Remove(toEvict[i], out var evicted))
+         {
+            if (evicted.LastFencingToken > shard.EvictedFencingFloor)
+            {
+               shard.EvictedFencingFloor = evicted.LastFencingToken;
+            }
+
+            Interlocked.Decrement(ref _trackedResourceCount);
+         }
+      }
+   }
+
+   private static bool HasActiveLeaseIdLocked(InMemoryResourceState state, string leaseId)
+   {
+      for (var i = 0; i < state.Holders.Count; i++)
+      {
+         if (string.Equals(state.Holders[i].LeaseId, leaseId, StringComparison.Ordinal))
+         {
+            return true;
+         }
+      }
+
+      return false;
+   }
 
    private static int FindHolderIndexLocked(InMemoryResourceState state, string leaseId, FencingToken fencingToken)
    {
@@ -1211,14 +1567,37 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
 
       var activeMode = state.Holders[0].Mode;
 
-      return requestedMode switch
+      switch (requestedMode)
       {
-         LeaseMode.Exclusive => false,
-         LeaseMode.Read => activeMode == LeaseMode.Read && state.PendingWriters == 0,
-         LeaseMode.Semaphore => activeMode == LeaseMode.Semaphore
-            && state.Holders.Count < Math.Min(state.Holders[0].MaxConcurrency, requestedMaxConcurrency),
-         _ => false
-      };
+         case LeaseMode.Exclusive:
+            return false;
+
+         case LeaseMode.Read:
+            return activeMode == LeaseMode.Read && state.PendingWriters == 0;
+
+         case LeaseMode.Semaphore:
+         {
+            if (activeMode != LeaseMode.Semaphore)
+            {
+               return false;
+            }
+
+            var effectiveCap = requestedMaxConcurrency;
+
+            for (var i = 0; i < state.Holders.Count; i++)
+            {
+               if (state.Holders[i].MaxConcurrency < effectiveCap)
+               {
+                  effectiveCap = state.Holders[i].MaxConcurrency;
+               }
+            }
+
+            return state.Holders.Count < effectiveCap;
+         }
+
+         default:
+            return false;
+      }
    }
 
    private static long AddTicksSaturating(long nowTicks, long deltaTicks)

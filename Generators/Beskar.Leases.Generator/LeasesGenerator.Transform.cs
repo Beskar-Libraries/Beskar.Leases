@@ -203,7 +203,7 @@ public sealed partial class LeasesGenerator
       {
          case LeaseEntryKind.Global:
             scopeOrSchema = "global";
-            keyOrTable = string.IsNullOrEmpty(prefix) ? memberName : $"{prefix}:{memberName}";
+            keyOrTable = string.IsNullOrEmpty(prefix) ? memberName : $"{prefix}.{memberName}";
             break;
 
          case LeaseEntryKind.Keyed:
@@ -226,17 +226,17 @@ public sealed partial class LeasesGenerator
             }
 
             scopeOrSchema = "global";
-            keyOrTable = string.IsNullOrEmpty(prefix) ? memberName : $"{prefix}:{memberName}";
+            keyOrTable = string.IsNullOrEmpty(prefix) ? memberName : $"{prefix}.{memberName}";
             break;
 
          case LeaseEntryKind.Tenant:
             scopeOrSchema = string.Empty;
-            keyOrTable = string.IsNullOrEmpty(prefix) ? memberName : $"{prefix}:{memberName}";
+            keyOrTable = string.IsNullOrEmpty(prefix) ? memberName : $"{prefix}.{memberName}";
             break;
 
          case LeaseEntryKind.Partition:
             var rawStream = ReadNamedString(attr, "Stream") ?? memberName;
-            scopeOrSchema = string.IsNullOrEmpty(prefix) ? rawStream : $"{prefix}:{rawStream}";
+            scopeOrSchema = string.IsNullOrEmpty(prefix) ? rawStream : $"{prefix}.{rawStream}";
             keyOrTable = string.Empty;
             break;
 
@@ -257,7 +257,7 @@ public sealed partial class LeasesGenerator
             }
 
             scopeOrSchema = "global";
-            keyOrTable = string.IsNullOrEmpty(prefix) ? $"leader:{memberName}" : $"{prefix}:leader:{memberName}";
+            keyOrTable = string.IsNullOrEmpty(prefix) ? $"leader.{memberName}" : $"{prefix}.leader.{memberName}";
             break;
       }
 

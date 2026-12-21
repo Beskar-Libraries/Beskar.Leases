@@ -1,5 +1,9 @@
+using System.Buffers.Binary;
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using Beskar.Leases.Contracts.Enums;
+using Beskar.Memory.Owners;
 
 namespace Beskar.Leases.Contracts.Primitives;
 
@@ -57,7 +61,7 @@ public readonly record struct LeaseResource(LeaseResourceKind Kind, string Scope
    public static LeaseResource Custom(string scope, string key)
       => new(LeaseResourceKind.Custom, scope, key);
 
-   /// <summary>Computes a deterministic 64-bit FNV-1a hash suitable for advisory locks, sharding, and notification routing.</summary>
+   /// <summary>Computes a deterministic 64-bit FNV-1a hash suitable for sharding and notification routing.</summary>
    public ulong ComputeHash64()
    {
       var hash = 14695981039346656037UL;
@@ -67,6 +71,79 @@ public readonly record struct LeaseResource(LeaseResourceKind Kind, string Scope
       hash = MixByte(hash, (byte)':');
       hash = MixChars(hash, Key);
       return hash;
+   }
+
+   /// <summary>
+   /// Writes a collision-resistant, length-delimited 32-byte SHA-256 digest of this resource into <paramref name="destination"/>.
+   /// </summary>
+   public void ComputeSha256(Span<byte> destination)
+   {
+      if (destination.Length < SHA256.HashSizeInBytes)
+      {
+         throw new ArgumentException("Destination buffer must be at least 32 bytes.", nameof(destination));
+      }
+
+      var scopeSpan = Scope.AsSpan();
+      var keySpan = Key.AsSpan();
+      var scopeBytes = Encoding.UTF8.GetByteCount(scopeSpan);
+      var keyBytes = Encoding.UTF8.GetByteCount(keySpan);
+      var totalBytes = 1 + 4 + scopeBytes + 4 + keyBytes;
+
+      if (totalBytes <= 512)
+      {
+         Span<byte> buffer = stackalloc byte[totalBytes];
+         WriteHashInput(buffer, (byte)Kind, scopeSpan, scopeBytes, keySpan, keyBytes);
+         SHA256.HashData(buffer, destination);
+         return;
+      }
+
+      using var owner = SpanOwner<byte>.Allocate(totalBytes);
+      var rented = owner.Span;
+      WriteHashInput(rented, (byte)Kind, scopeSpan, scopeBytes, keySpan, keyBytes);
+      SHA256.HashData(rented, destination);
+   }
+
+   /// <summary>Computes a collision-resistant 32-byte SHA-256 digest of this resource.</summary>
+   public byte[] ComputeSha256()
+   {
+      var digest = new byte[SHA256.HashSizeInBytes];
+      ComputeSha256(digest);
+      return digest;
+   }
+
+   /// <summary>Computes a 64-character lowercase hexadecimal SHA-256 digest of this resource.</summary>
+   public string ComputeSha256Hex()
+   {
+      Span<byte> digest = stackalloc byte[SHA256.HashSizeInBytes];
+      ComputeSha256(digest);
+      return Convert.ToHexStringLower(digest);
+   }
+
+   private static void WriteHashInput(
+      Span<byte> buffer,
+      byte kind,
+      ReadOnlySpan<char> scope,
+      int scopeByteCount,
+      ReadOnlySpan<char> key,
+      int keyByteCount)
+   {
+      buffer[0] = kind;
+      BinaryPrimitives.WriteInt32LittleEndian(buffer[1..], scopeByteCount);
+      var pos = 5;
+
+      if (scopeByteCount > 0)
+      {
+         Encoding.UTF8.GetBytes(scope, buffer.Slice(pos, scopeByteCount));
+         pos += scopeByteCount;
+      }
+
+      BinaryPrimitives.WriteInt32LittleEndian(buffer[pos..], keyByteCount);
+      pos += 4;
+
+      if (keyByteCount > 0)
+      {
+         Encoding.UTF8.GetBytes(key, buffer.Slice(pos, keyByteCount));
+      }
    }
 
    /// <summary>Formats the canonical storage key (<c>"{kind}:{scope}:{key}"</c>).</summary>

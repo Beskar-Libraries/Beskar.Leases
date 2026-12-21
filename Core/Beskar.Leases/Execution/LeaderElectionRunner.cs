@@ -2,6 +2,7 @@ using Beskar.Leases.Contracts.Enums;
 using Beskar.Leases.Contracts.Interfaces;
 using Beskar.Leases.Contracts.Models;
 using Beskar.Leases.Contracts.Primitives;
+using Beskar.Memory.Results;
 
 namespace Beskar.Leases.Execution;
 
@@ -13,7 +14,9 @@ public sealed class LeaderElectionRunner : ILeaderElection
    private readonly ILeaseManager _manager;
    private readonly LeaderElectionOptions _options;
    private readonly TimeProvider _timeProvider;
+   private readonly CancellationTokenSource _disposeCts = new();
    private ILeaseHandle? _currentLease;
+   private int _disposed;
 
    /// <summary>Initializes a new <see cref="LeaderElectionRunner"/>.</summary>
    public LeaderElectionRunner(
@@ -24,9 +27,21 @@ public sealed class LeaderElectionRunner : ILeaderElection
    {
       ArgumentNullException.ThrowIfNull(manager);
 
+      var resolvedOptions = options ?? new LeaderElectionOptions();
+
+      if (resolvedOptions.LeaseDuration <= TimeSpan.Zero)
+      {
+         throw new ArgumentOutOfRangeException(nameof(options), "Leader election LeaseDuration must be strictly positive.");
+      }
+
+      if (resolvedOptions.RetryInterval <= TimeSpan.Zero)
+      {
+         throw new ArgumentOutOfRangeException(nameof(options), "Leader election RetryInterval must be strictly positive.");
+      }
+
       _manager = manager;
       Resource = resource;
-      _options = options ?? new LeaderElectionOptions();
+      _options = resolvedOptions;
       _timeProvider = timeProvider ?? (manager is LeaseManager concrete ? concrete.TimeProvider : TimeProvider.System);
    }
 
@@ -46,32 +61,66 @@ public sealed class LeaderElectionRunner : ILeaderElection
    {
       ArgumentNullException.ThrowIfNull(onLeading);
 
+      if (Volatile.Read(ref _disposed) != 0 || ct.IsCancellationRequested)
+      {
+         return;
+      }
+
+      using var runCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _disposeCts.Token);
+      var runToken = runCts.Token;
+
       var acquireOptions = new LeaseAcquireOptions(
          Ttl: _options.LeaseDuration,
          AcquireTimeout: _options.RetryInterval,
          AutoRenew: true,
          Metadata: _options.Metadata);
 
-      while (!ct.IsCancellationRequested)
+      while (!runToken.IsCancellationRequested && Volatile.Read(ref _disposed) == 0)
       {
-         var acquire = await _manager.AcquireAsync(Resource, LeaseMode.Exclusive, 1, acquireOptions, ct).ConfigureAwait(false);
+         Result<ILeaseHandle, LeaseError> acquire;
+
+         try
+         {
+            acquire = await _manager.AcquireAsync(Resource, LeaseMode.Exclusive, 1, acquireOptions, runToken).ConfigureAwait(false);
+         }
+         catch (OperationCanceledException) when (runToken.IsCancellationRequested)
+         {
+            return;
+         }
 
          if (acquire.Failed)
          {
-            if (acquire.Error.Code == LeaseErrorCode.StoreDisposed)
+            if (acquire.Error.Code is LeaseErrorCode.StoreDisposed
+               or LeaseErrorCode.InvalidResource
+               or LeaseErrorCode.InvalidOptions
+               or LeaseErrorCode.InvalidOwner)
             {
                return;
             }
 
             if (acquire.Error.Code != LeaseErrorCode.Timeout && acquire.Error.Code != LeaseErrorCode.AlreadyHeld)
             {
-               await Task.Delay(_options.RetryInterval, _timeProvider, ct).ConfigureAwait(false);
+               try
+               {
+                  await Task.Delay(_options.RetryInterval, _timeProvider, runToken).ConfigureAwait(false);
+               }
+               catch (OperationCanceledException) when (runToken.IsCancellationRequested)
+               {
+                  return;
+               }
             }
 
             continue;
          }
 
          var lease = acquire.Success;
+
+         if (runToken.IsCancellationRequested || Volatile.Read(ref _disposed) != 0)
+         {
+            await lease.DisposeAsync().ConfigureAwait(false);
+            return;
+         }
+
          Volatile.Write(ref _currentLease, lease);
 
          if (_manager is LeaseManager concreteManager)
@@ -79,7 +128,7 @@ public sealed class LeaderElectionRunner : ILeaderElection
             concreteManager.EmitEvent(LeaseEventKind.LeaderElected, Resource, LeaseMode.Exclusive, lease.FencingToken, TimeSpan.Zero, null);
          }
 
-         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, lease.LostToken);
+         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(runToken, lease.LostToken);
 
          try
          {
@@ -104,6 +153,19 @@ public sealed class LeaderElectionRunner : ILeaderElection
    /// <inheritdoc />
    public async ValueTask DisposeAsync()
    {
+      if (Interlocked.Exchange(ref _disposed, 1) != 0)
+      {
+         return;
+      }
+
+      try
+      {
+         await _disposeCts.CancelAsync().ConfigureAwait(false);
+      }
+      catch (ObjectDisposedException)
+      {
+      }
+
       var active = Interlocked.Exchange(ref _currentLease, null);
 
       if (active is not null)

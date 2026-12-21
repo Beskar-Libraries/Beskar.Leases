@@ -14,4 +14,5 @@ public readonly record struct LeaseEvent(
    FencingToken FencingToken,
    DateTimeOffset TimestampUtc,
    TimeSpan Duration,
-   LeaseErrorCode? ErrorCode = null);
+   LeaseErrorCode? ErrorCode = null,
+   string? TargetOwnerId = null);

@@ -1,5 +1,5 @@
 using System.Collections.Concurrent;
-using System.Globalization;
+using System.Security.Cryptography;
 using Beskar.Leases.Contracts.Enums;
 using Beskar.Leases.Contracts.Interfaces;
 using Beskar.Leases.Contracts.Models;
@@ -24,11 +24,11 @@ public sealed class LeaseManager : ILeaseManager
    private readonly TimeProvider _timeProvider;
    private readonly Lock _observerGate = new();
    private readonly List<ILeaseObserver> _observers = [];
+   private readonly ILeaseObserver[] _ownedObservers;
    private readonly AsyncLocal<ConcurrentDictionary<LeaseResource, ReentrantLeaseEntry>?> _reentrantFlow = new();
    private readonly bool _ownsStore;
    private readonly bool _ownsNotificationBus;
    private ILeaseObserver[] _observerSnapshot;
-   private long _leaseSequence;
    private int _disposed;
 
    /// <summary>Initializes a new <see cref="LeaseManager"/>.</summary>
@@ -40,6 +40,19 @@ public sealed class LeaseManager : ILeaseManager
       IEnumerable<ILeaseObserver>? observers = null,
       bool ownsStore = false,
       bool ownsNotificationBus = false)
+      : this(store, options, notificationBus, timeProvider, observers, ownedObservers: null, ownsStore, ownsNotificationBus)
+   {
+   }
+
+   internal LeaseManager(
+      ILeaseStore store,
+      LeaseManagerOptions? options,
+      ILeaseNotificationBus? notificationBus,
+      TimeProvider? timeProvider,
+      IEnumerable<ILeaseObserver>? observers,
+      IReadOnlyList<ILeaseObserver>? ownedObservers,
+      bool ownsStore,
+      bool ownsNotificationBus)
    {
       ArgumentNullException.ThrowIfNull(store);
 
@@ -54,6 +67,7 @@ public sealed class LeaseManager : ILeaseManager
       }
 
       _observerSnapshot = [.. _observers];
+      _ownedObservers = ownedObservers is { Count: > 0 } ? [.. ownedObservers] : [];
       _ownsStore = ownsStore;
       _ownsNotificationBus = ownsNotificationBus;
    }
@@ -87,6 +101,13 @@ public sealed class LeaseManager : ILeaseManager
          return ValueTask.FromResult<Result<ILeaseHandle, LeaseError>>(new(LeaseError.StoreDisposed()));
       }
 
+      var ttlValidation = ValidateRequestedTtl(options.Ttl, out var resolvedTtl);
+
+      if (ttlValidation.Failed)
+      {
+         return ValueTask.FromResult<Result<ILeaseHandle, LeaseError>>(new(ttlValidation.Error));
+      }
+
       ConcurrentDictionary<LeaseResource, ReentrantLeaseEntry>? flowMap = null;
 
       if (options.AllowReentry)
@@ -99,7 +120,7 @@ public sealed class LeaseManager : ILeaseManager
          }
       }
 
-      return TryAcquireWithFlowMapAsync(resource, mode, maxConcurrency, options, flowMap, ct);
+      return TryAcquireWithFlowMapAsync(resource, mode, maxConcurrency, resolvedTtl, options, flowMap, ct);
    }
 
    /// <inheritdoc />
@@ -117,6 +138,20 @@ public sealed class LeaseManager : ILeaseManager
          return ValueTask.FromResult<Result<ILeaseHandle, LeaseError>>(new(LeaseError.StoreDisposed()));
       }
 
+      var ttlValidation = ValidateRequestedTtl(options.Ttl, out var resolvedTtl);
+
+      if (ttlValidation.Failed)
+      {
+         return ValueTask.FromResult<Result<ILeaseHandle, LeaseError>>(new(ttlValidation.Error));
+      }
+
+      var timeoutValidation = ValidateRequestedTimeout(options.AcquireTimeout, out var resolvedTimeout);
+
+      if (timeoutValidation.Failed)
+      {
+         return ValueTask.FromResult<Result<ILeaseHandle, LeaseError>>(new(timeoutValidation.Error));
+      }
+
       ConcurrentDictionary<LeaseResource, ReentrantLeaseEntry>? flowMap = null;
 
       if (options.AllowReentry)
@@ -129,25 +164,11 @@ public sealed class LeaseManager : ILeaseManager
          }
       }
 
-      var firstAttempt = TryAcquireWithFlowMapAsync(resource, mode, maxConcurrency, options, flowMap, ct);
-
-      if (firstAttempt.IsCompletedSuccessfully)
-      {
-         var firstResult = firstAttempt.Result;
-
-         if (firstResult.IsSuccess || firstResult.Error.Code != LeaseErrorCode.AlreadyHeld)
-         {
-            return ValueTask.FromResult(firstResult);
-         }
-
-         return AcquireWaitLoopAsync(resource, mode, maxConcurrency, options, flowMap, ct);
-      }
-
-      return AcquireFromPendingFirstAttemptAsync(firstAttempt, resource, mode, maxConcurrency, options, flowMap, ct);
+      return AcquireWithFlowMapAsync(resource, mode, maxConcurrency, resolvedTtl, resolvedTimeout, options, flowMap, ct);
    }
 
    /// <inheritdoc />
-   public async ValueTask<Result<IMultiLeaseHandle, LeaseError>> AcquireAllAsync(
+   public ValueTask<Result<IMultiLeaseHandle, LeaseError>> AcquireAllAsync(
       IReadOnlyList<LeaseResource> resources,
       LeaseAcquireOptions options = default,
       CancellationToken ct = default)
@@ -157,52 +178,31 @@ public sealed class LeaseManager : ILeaseManager
 
       if (Volatile.Read(ref _disposed) != 0)
       {
-         return new(LeaseError.StoreDisposed());
+         return ValueTask.FromResult<Result<IMultiLeaseHandle, LeaseError>>(new(LeaseError.StoreDisposed()));
       }
 
       if (resources.Count == 0)
       {
-         return new(LeaseError.InvalidResource("At least one resource must be specified for AcquireAllAsync."));
+         return ValueTask.FromResult<Result<IMultiLeaseHandle, LeaseError>>(
+            new(LeaseError.InvalidResource("At least one resource must be specified for AcquireAllAsync.")));
       }
 
-      var distinct = new List<LeaseResource>(resources.Count);
+      var ttlValidation = ValidateRequestedTtl(options.Ttl, out var resolvedTtl);
 
-      for (var i = 0; i < resources.Count; i++)
+      if (ttlValidation.Failed)
       {
-         var item = resources[i];
-
-         if (!distinct.Contains(item))
-         {
-            distinct.Add(item);
-         }
+         return ValueTask.FromResult<Result<IMultiLeaseHandle, LeaseError>>(new(ttlValidation.Error));
       }
 
-      distinct.Sort();
+      var timeoutValidation = ValidateRequestedTimeout(options.AcquireTimeout, out var resolvedTimeout);
 
-      var acquired = new List<ILeaseHandle>(distinct.Count);
-
-      try
+      if (timeoutValidation.Failed)
       {
-         for (var i = 0; i < distinct.Count; i++)
-         {
-            var result = await AcquireAsync(distinct[i], LeaseMode.Exclusive, 1, options, ct).ConfigureAwait(false);
-
-            if (result.Failed)
-            {
-               await ReleaseAllQuietlyAsync(acquired).ConfigureAwait(false);
-               return new(result.Error);
-            }
-
-            acquired.Add(result.Success);
-         }
-
-         return new(new MultiLeaseHandle([.. acquired]));
+         return ValueTask.FromResult<Result<IMultiLeaseHandle, LeaseError>>(new(timeoutValidation.Error));
       }
-      catch
-      {
-         await ReleaseAllQuietlyAsync(acquired).ConfigureAwait(false);
-         throw;
-      }
+
+      var flowMap = options.AllowReentry ? EnsureFlowMap() : null;
+      return AcquireAllCoreAsync(resources, resolvedTtl, resolvedTimeout, options, flowMap, ct);
    }
 
    /// <inheritdoc />
@@ -242,7 +242,6 @@ public sealed class LeaseManager : ILeaseManager
          }
          catch
          {
-            // ignored
          }
       }
 
@@ -266,7 +265,7 @@ public sealed class LeaseManager : ILeaseManager
       for (var i = 0; i < resources.Count; i++)
       {
          var affected = resources[i];
-         EmitEvent(LeaseEventKind.OwnerRevoked, affected, LeaseMode.Exclusive, FencingToken.Zero, TimeSpan.Zero, null);
+         EmitEvent(LeaseEventKind.OwnerRevoked, affected, LeaseMode.Exclusive, FencingToken.Zero, TimeSpan.Zero, null, targetOwnerId: ownerId);
 
          try
          {
@@ -306,6 +305,26 @@ public sealed class LeaseManager : ILeaseManager
          return;
       }
 
+      for (var i = 0; i < _ownedObservers.Length; i++)
+      {
+         var observer = _ownedObservers[i];
+
+         try
+         {
+            if (observer is IAsyncDisposable asyncDisposable)
+            {
+               await asyncDisposable.DisposeAsync().ConfigureAwait(false);
+            }
+            else if (observer is IDisposable disposable)
+            {
+               disposable.Dispose();
+            }
+         }
+         catch
+         {
+         }
+      }
+
       if (_ownsNotificationBus)
       {
          await _notificationBus.DisposeAsync().ConfigureAwait(false);
@@ -324,6 +343,16 @@ public sealed class LeaseManager : ILeaseManager
       FencingToken token,
       TimeSpan duration,
       LeaseErrorCode? errorCode)
+      => EmitEvent(kind, resource, mode, token, duration, errorCode, targetOwnerId: null);
+
+   internal void EmitEvent(
+      LeaseEventKind kind,
+      LeaseResource resource,
+      LeaseMode mode,
+      FencingToken token,
+      TimeSpan duration,
+      LeaseErrorCode? errorCode,
+      string? targetOwnerId)
    {
       var snapshot = Volatile.Read(ref _observerSnapshot);
 
@@ -332,7 +361,7 @@ public sealed class LeaseManager : ILeaseManager
          return;
       }
 
-      var ev = new LeaseEvent(kind, resource, mode, _options.OwnerId, token, _timeProvider.GetUtcNow(), duration, errorCode);
+      var ev = new LeaseEvent(kind, resource, mode, _options.OwnerId, token, _timeProvider.GetUtcNow(), duration, errorCode, targetOwnerId);
 
       for (var i = 0; i < snapshot.Length; i++)
       {
@@ -346,27 +375,186 @@ public sealed class LeaseManager : ILeaseManager
       }
    }
 
-   private ValueTask<Result<ILeaseHandle, LeaseError>> TryAcquireWithFlowMapAsync(
+   private ValueTask<Result<ILeaseHandle, LeaseError>> AcquireWithFlowMapAsync(
       LeaseResource resource,
       LeaseMode mode,
       int maxConcurrency,
+      TimeSpan resolvedTtl,
+      TimeSpan resolvedTimeout,
       LeaseAcquireOptions options,
       ConcurrentDictionary<LeaseResource, ReentrantLeaseEntry>? flowMap,
       CancellationToken ct)
    {
-      var ttl = ResolvePositive(options.Ttl, _options.DefaultTtl);
+      var firstAttempt = TryAcquireWithFlowMapAsync(resource, mode, maxConcurrency, resolvedTtl, options, flowMap, ct);
+
+      if (firstAttempt.IsCompletedSuccessfully)
+      {
+         var firstResult = firstAttempt.Result;
+
+         if (firstResult.IsSuccess || firstResult.Error.Code != LeaseErrorCode.AlreadyHeld)
+         {
+            return ValueTask.FromResult(firstResult);
+         }
+
+         return AcquireWaitLoopAsync(resource, mode, maxConcurrency, resolvedTtl, resolvedTimeout, options, flowMap, ct);
+      }
+
+      return AcquireFromPendingFirstAttemptAsync(firstAttempt, resource, mode, maxConcurrency, resolvedTtl, resolvedTimeout, options, flowMap, ct);
+   }
+
+   private async ValueTask<Result<IMultiLeaseHandle, LeaseError>> AcquireAllCoreAsync(
+      IReadOnlyList<LeaseResource> resources,
+      TimeSpan resolvedTtl,
+      TimeSpan resolvedTimeout,
+      LeaseAcquireOptions options,
+      ConcurrentDictionary<LeaseResource, ReentrantLeaseEntry>? flowMap,
+      CancellationToken ct)
+   {
+      var seen = new HashSet<LeaseResource>(resources.Count);
+      var distinct = new List<LeaseResource>(resources.Count);
+
+      for (var i = 0; i < resources.Count; i++)
+      {
+         var item = resources[i];
+
+         if (seen.Add(item))
+         {
+            distinct.Add(item);
+         }
+      }
+
+      distinct.Sort();
+
+      var infinite = resolvedTimeout == Timeout.InfiniteTimeSpan;
+      var deadlineTicks = infinite
+         ? long.MaxValue
+         : AddTicksSaturating(_timeProvider.GetUtcNow().UtcTicks, resolvedTimeout.Ticks);
+
+      var acquired = new List<ILeaseHandle>(distinct.Count);
+
+      try
+      {
+         for (var i = 0; i < distinct.Count; i++)
+         {
+            if (TryFindLostHandle(acquired, out var lostResource))
+            {
+               await ReleaseAllQuietlyAsync(acquired).ConfigureAwait(false);
+               return new(LeaseError.LeaseLost(lostResource));
+            }
+
+            TimeSpan stepTimeout;
+
+            if (infinite)
+            {
+               stepTimeout = Timeout.InfiniteTimeSpan;
+            }
+            else
+            {
+               var remainingTicks = deadlineTicks - _timeProvider.GetUtcNow().UtcTicks;
+
+               if (remainingTicks <= 0)
+               {
+                  await ReleaseAllQuietlyAsync(acquired).ConfigureAwait(false);
+                  return new(LeaseError.Timeout(distinct[i]));
+               }
+
+               stepTimeout = TimeSpan.FromTicks(remainingTicks);
+            }
+
+            CancellationTokenSource? linkedLossCts = null;
+            var stepToken = ct;
+
+            if (acquired.Count > 0)
+            {
+               var tokens = new CancellationToken[acquired.Count + 1];
+               tokens[0] = ct;
+
+               for (var j = 0; j < acquired.Count; j++)
+               {
+                  tokens[j + 1] = acquired[j].LostToken;
+               }
+
+               linkedLossCts = CancellationTokenSource.CreateLinkedTokenSource(tokens);
+               stepToken = linkedLossCts.Token;
+            }
+
+            try
+            {
+               Result<ILeaseHandle, LeaseError> result;
+
+               if (flowMap is not null && TryReenter(flowMap, distinct[i], LeaseMode.Exclusive, out var reentrant))
+               {
+                  result = new(reentrant!);
+               }
+               else
+               {
+                  result = await AcquireWithFlowMapAsync(
+                     distinct[i],
+                     LeaseMode.Exclusive,
+                     1,
+                     resolvedTtl,
+                     stepTimeout,
+                     options,
+                     flowMap,
+                     stepToken).ConfigureAwait(false);
+               }
+
+               if (result.Failed)
+               {
+                  await ReleaseAllQuietlyAsync(acquired).ConfigureAwait(false);
+                  return new(result.Error);
+               }
+
+               acquired.Add(result.Success);
+
+               if (TryFindLostHandle(acquired, out var lostAfterStep))
+               {
+                  await ReleaseAllQuietlyAsync(acquired).ConfigureAwait(false);
+                  return new(LeaseError.LeaseLost(lostAfterStep));
+               }
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+               var lostRes = TryFindLostHandle(acquired, out var foundLost) ? foundLost : distinct[i];
+               await ReleaseAllQuietlyAsync(acquired).ConfigureAwait(false);
+               return new(LeaseError.LeaseLost(lostRes));
+            }
+            finally
+            {
+               linkedLossCts?.Dispose();
+            }
+         }
+
+         return new(new MultiLeaseHandle([.. acquired]));
+      }
+      catch
+      {
+         await ReleaseAllQuietlyAsync(acquired).ConfigureAwait(false);
+         throw;
+      }
+   }
+
+   private ValueTask<Result<ILeaseHandle, LeaseError>> TryAcquireWithFlowMapAsync(
+      LeaseResource resource,
+      LeaseMode mode,
+      int maxConcurrency,
+      TimeSpan resolvedTtl,
+      LeaseAcquireOptions options,
+      ConcurrentDictionary<LeaseResource, ReentrantLeaseEntry>? flowMap,
+      CancellationToken ct)
+   {
       var autoRenew = options.AutoRenew ?? _options.AutoRenew;
       var leaseId = NextLeaseId();
-      var request = new LeaseAcquireRequest(resource, mode, _options.OwnerId, leaseId, ttl, maxConcurrency, options.Metadata);
+      var request = new LeaseAcquireRequest(resource, mode, _options.OwnerId, leaseId, resolvedTtl, maxConcurrency, options.Metadata);
 
       var task = _store.TryAcquireAsync(request, ct);
 
       if (task.IsCompletedSuccessfully)
       {
-         return ValueTask.FromResult(FinalizeTryAcquire(task.Result, resource, mode, ttl, autoRenew, flowMap));
+         return ValueTask.FromResult(FinalizeTryAcquire(task.Result, resource, mode, resolvedTtl, autoRenew, flowMap));
       }
 
-      return AwaitTryAcquireAsync(task, resource, mode, ttl, autoRenew, flowMap);
+      return AwaitTryAcquireAsync(task, resource, mode, resolvedTtl, autoRenew, flowMap);
    }
 
    private async ValueTask<Result<ILeaseHandle, LeaseError>> AcquireFromPendingFirstAttemptAsync(
@@ -374,6 +562,8 @@ public sealed class LeaseManager : ILeaseManager
       LeaseResource resource,
       LeaseMode mode,
       int maxConcurrency,
+      TimeSpan resolvedTtl,
+      TimeSpan resolvedTimeout,
       LeaseAcquireOptions options,
       ConcurrentDictionary<LeaseResource, ReentrantLeaseEntry>? flowMap,
       CancellationToken ct)
@@ -385,44 +575,59 @@ public sealed class LeaseManager : ILeaseManager
          return firstAttempt;
       }
 
-      return await AcquireWaitLoopAsync(resource, mode, maxConcurrency, options, flowMap, ct).ConfigureAwait(false);
+      return await AcquireWaitLoopAsync(resource, mode, maxConcurrency, resolvedTtl, resolvedTimeout, options, flowMap, ct).ConfigureAwait(false);
    }
 
    private async ValueTask<Result<ILeaseHandle, LeaseError>> AcquireWaitLoopAsync(
       LeaseResource resource,
       LeaseMode mode,
       int maxConcurrency,
+      TimeSpan resolvedTtl,
+      TimeSpan acquireTimeout,
       LeaseAcquireOptions options,
       ConcurrentDictionary<LeaseResource, ReentrantLeaseEntry>? flowMap,
       CancellationToken ct)
    {
       var startTimestamp = _timeProvider.GetTimestamp();
-      var acquireTimeout = ResolveNonNegative(options.AcquireTimeout, _options.DefaultAcquireTimeout);
 
-      if (acquireTimeout <= TimeSpan.Zero)
+      if (acquireTimeout == TimeSpan.Zero)
       {
          LeaseMetrics.RecordContention(resource.Kind.ToFastString(), timedOut: true);
          EmitEvent(LeaseEventKind.TimedOut, resource, mode, FencingToken.Zero, TimeSpan.Zero, LeaseErrorCode.Timeout);
          return new(LeaseError.Timeout(resource));
       }
 
-      var deadlineTicks = _timeProvider.GetUtcNow().UtcTicks + acquireTimeout.Ticks;
+      var infinite = acquireTimeout == Timeout.InfiniteTimeSpan;
+      var deadlineTicks = infinite
+         ? long.MaxValue
+         : AddTicksSaturating(_timeProvider.GetUtcNow().UtcTicks, acquireTimeout.Ticks);
       var pollDelayMs = Math.Max(1.0, _options.PollingInterval.TotalMilliseconds);
       var maxPollMs = Math.Max(pollDelayMs, _options.MaxPollingInterval.TotalMilliseconds);
 
       while (true)
       {
-         var remainingTicks = deadlineTicks - _timeProvider.GetUtcNow().UtcTicks;
+         ct.ThrowIfCancellationRequested();
 
-         if (remainingTicks <= 0)
+         TimeSpan remaining;
+
+         if (infinite)
          {
-            var elapsed = _timeProvider.GetElapsedTime(startTimestamp);
-            LeaseMetrics.RecordContention(resource.Kind.ToFastString(), timedOut: true);
-            EmitEvent(LeaseEventKind.TimedOut, resource, mode, FencingToken.Zero, elapsed, LeaseErrorCode.Timeout);
-            return new(LeaseError.Timeout(resource));
+            remaining = TimeSpan.FromMilliseconds(maxPollMs);
          }
+         else
+         {
+            var remainingTicks = deadlineTicks - _timeProvider.GetUtcNow().UtcTicks;
 
-         var remaining = TimeSpan.FromTicks(remainingTicks);
+            if (remainingTicks <= 0)
+            {
+               var elapsed = _timeProvider.GetElapsedTime(startTimestamp);
+               LeaseMetrics.RecordContention(resource.Kind.ToFastString(), timedOut: true);
+               EmitEvent(LeaseEventKind.TimedOut, resource, mode, FencingToken.Zero, elapsed, LeaseErrorCode.Timeout);
+               return new(LeaseError.Timeout(resource));
+            }
+
+            remaining = TimeSpan.FromTicks(remainingTicks);
+         }
 
          if (_store is IWaitableLeaseStore waitable)
          {
@@ -446,7 +651,7 @@ public sealed class LeaseManager : ILeaseManager
             pollDelayMs = Math.Min(maxPollMs, pollDelayMs * 1.5);
          }
 
-         var attempt = await TryAcquireWithFlowMapAsync(resource, mode, maxConcurrency, options, flowMap, ct).ConfigureAwait(false);
+         var attempt = await TryAcquireWithFlowMapAsync(resource, mode, maxConcurrency, resolvedTtl, options, flowMap, ct).ConfigureAwait(false);
 
          if (attempt.IsSuccess)
          {
@@ -491,17 +696,37 @@ public sealed class LeaseManager : ILeaseManager
       LeaseMode requestedMode,
       out ILeaseHandle? handle)
    {
-      if (map.TryGetValue(resource, out var entry) && !entry.RootHandle.IsLost)
+      if (map.TryGetValue(resource, out var entry))
       {
-         var compatible = entry.RootHandle.Mode == LeaseMode.Exclusive
-            || (entry.RootHandle.Mode == LeaseMode.Read && requestedMode == LeaseMode.Read);
-
-         if (compatible)
+         while (true)
          {
-            Interlocked.Increment(ref entry.ReferenceCount);
-            EmitEvent(LeaseEventKind.Reentered, resource, entry.RootHandle.Mode, entry.RootHandle.FencingToken, TimeSpan.Zero, null);
-            handle = new ReentrantLeaseHandle(entry, RemoveReentrantEntry);
-            return true;
+            var currentCount = Volatile.Read(ref entry.ReferenceCount);
+
+            if (currentCount <= 0 || entry.RootHandle.IsLost)
+            {
+               break;
+            }
+
+            var compatible = entry.RootHandle.Mode == LeaseMode.Exclusive
+               || (entry.RootHandle.Mode == LeaseMode.Read && requestedMode == LeaseMode.Read);
+
+            if (!compatible)
+            {
+               break;
+            }
+
+            if (Interlocked.CompareExchange(ref entry.ReferenceCount, currentCount + 1, currentCount) == currentCount)
+            {
+               if (entry.RootHandle.IsLost)
+               {
+                  Interlocked.Decrement(ref entry.ReferenceCount);
+                  break;
+               }
+
+               EmitEvent(LeaseEventKind.Reentered, resource, entry.RootHandle.Mode, entry.RootHandle.FencingToken, TimeSpan.Zero, null);
+               handle = new ReentrantLeaseHandle(entry, RemoveReentrantEntry);
+               return true;
+            }
          }
       }
 
@@ -565,7 +790,7 @@ public sealed class LeaseManager : ILeaseManager
          _timeProvider,
          EmitEvent);
 
-      if (flowMap is null)
+      if (flowMap is null || mode == LeaseMode.Semaphore)
       {
          return new(rootHandle);
       }
@@ -577,14 +802,54 @@ public sealed class LeaseManager : ILeaseManager
          ReferenceCount = 1
       };
 
-      flowMap[resource] = entry;
+      if (!flowMap.TryAdd(resource, entry))
+      {
+         return new(rootHandle);
+      }
+
       return new(new ReentrantLeaseHandle(entry, RemoveReentrantEntry));
    }
 
-   private string NextLeaseId()
+   private VoidResult<LeaseError> ValidateRequestedTtl(TimeSpan? requested, out TimeSpan resolved)
    {
-      var seq = Interlocked.Increment(ref _leaseSequence);
-      return $"{_options.OwnerId}:{seq.ToString(CultureInfo.InvariantCulture)}";
+      resolved = requested ?? _options.DefaultTtl;
+      return LeaseValidation.ValidateTtl(resolved);
+   }
+
+   private VoidResult<LeaseError> ValidateRequestedTimeout(TimeSpan? requested, out TimeSpan resolved)
+   {
+      resolved = requested ?? _options.DefaultAcquireTimeout;
+
+      if (resolved < TimeSpan.Zero && resolved != Timeout.InfiniteTimeSpan)
+      {
+         return new(LeaseError.InvalidOptions("Lease acquire timeout must be non-negative or Timeout.InfiniteTimeSpan."));
+      }
+
+      return new();
+   }
+
+   private static bool TryFindLostHandle(List<ILeaseHandle> handles, out LeaseResource resource)
+   {
+      for (var i = 0; i < handles.Count; i++)
+      {
+         if (handles[i].IsLost)
+         {
+            resource = handles[i].Resource;
+            return true;
+         }
+      }
+
+      resource = default;
+      return false;
+   }
+
+   private static string NextLeaseId()
+      => RandomNumberGenerator.GetHexString(32, lowercase: true);
+
+   private static long AddTicksSaturating(long nowTicks, long deltaTicks)
+   {
+      var maxTicks = DateTimeOffset.MaxValue.UtcTicks;
+      return deltaTicks >= maxTicks - nowTicks ? maxTicks : nowTicks + deltaTicks;
    }
 
    private static async ValueTask ReleaseAllQuietlyAsync(List<ILeaseHandle> acquired)
@@ -600,13 +865,4 @@ public sealed class LeaseManager : ILeaseManager
          }
       }
    }
-
-   private static TimeSpan ResolvePositive(TimeSpan? requested, TimeSpan fallback)
-   {
-      var value = requested ?? fallback;
-      return value > TimeSpan.Zero ? value : fallback;
-   }
-
-   private static TimeSpan ResolveNonNegative(TimeSpan? requested, TimeSpan fallback)
-      => requested ?? fallback;
 }

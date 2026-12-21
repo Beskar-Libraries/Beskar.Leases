@@ -10,6 +10,7 @@ namespace Beskar.Leases.Execution;
 internal sealed class LeaseHandle : ILeaseHandle
 {
    private static readonly CancellationToken CanceledToken = new(canceled: true);
+   private static readonly TimeSpan MaxTimerDueTime = TimeSpan.FromMilliseconds(int.MaxValue);
 
    private readonly ILeaseStore _store;
    private readonly ILeaseNotificationBus _notificationBus;
@@ -18,6 +19,9 @@ internal sealed class LeaseHandle : ILeaseHandle
    private readonly double _renewRatio;
    private readonly TimeSpan _safetyMargin;
    private readonly Action<LeaseEventKind, LeaseResource, LeaseMode, FencingToken, TimeSpan, LeaseErrorCode?> _emitEvent;
+   private readonly SemaphoreSlim _opGate = new(1, 1);
+   private readonly Lock _lostGate = new();
+   private readonly ITimer? _expiryTimer;
    private readonly CancellationTokenSource? _heartbeatCts;
    private readonly Task? _heartbeatTask;
 
@@ -26,6 +30,7 @@ internal sealed class LeaseHandle : ILeaseHandle
    private ulong _fencingTokenValue;
    private long _expiresAtUtcTicks;
    private int _state;
+   private int _serverConfirmedLost;
    private int _disposed;
 
    public LeaseHandle(
@@ -51,13 +56,29 @@ internal sealed class LeaseHandle : ILeaseHandle
       _notificationBus = notificationBus;
       _timeProvider = timeProvider;
       _ttl = ttl;
-      _renewRatio = Math.Clamp(renewRatio, 0.2, 0.75);
+      _renewRatio = double.IsNaN(renewRatio) || double.IsInfinity(renewRatio)
+         ? 0.45
+         : Math.Clamp(renewRatio, 0.2, 0.75);
       _safetyMargin = safetyMargin > TimeSpan.Zero ? safetyMargin : TimeSpan.Zero;
       _emitEvent = emitEvent;
 
-      if (autoRenew && ttl >= TimeSpan.FromMilliseconds(80))
+      var initialRemaining = ComputeRemainingTime();
+
+      if (initialRemaining <= TimeSpan.Zero)
       {
-         _lostCts = new CancellationTokenSource();
+         _state = 2;
+      }
+      else
+      {
+         _expiryTimer = _timeProvider.CreateTimer(
+            static state => ((LeaseHandle)state!).OnExpiryTimerElapsed(),
+            this,
+            ClampTimerDelay(initialRemaining),
+            Timeout.InfiniteTimeSpan);
+      }
+
+      if (autoRenew && _state == 0 && ttl >= TimeSpan.FromMilliseconds(80))
+      {
          _heartbeatCts = new CancellationTokenSource();
          _heartbeatTask = RunHeartbeatLoopAsync(_heartbeatCts.Token);
       }
@@ -81,39 +102,16 @@ internal sealed class LeaseHandle : ILeaseHandle
    {
       get
       {
-         if (Volatile.Read(ref _state) != 0)
+         lock (_lostGate)
          {
-            return CanceledToken;
-         }
-
-         var existing = Volatile.Read(ref _lostCts);
-
-         if (existing is not null)
-         {
-            return existing.Token;
-         }
-
-         var created = new CancellationTokenSource();
-         var prior = Interlocked.CompareExchange(ref _lostCts, created, null);
-
-         if (prior is not null)
-         {
-            created.Dispose();
-            return prior.Token;
-         }
-
-         if (Volatile.Read(ref _state) != 0)
-         {
-            try
+            if (Volatile.Read(ref _state) != 0 || Volatile.Read(ref _disposed) != 0)
             {
-               created.Cancel();
+               return CanceledToken;
             }
-            catch (ObjectDisposedException)
-            {
-            }
-         }
 
-         return created.Token;
+            _lostCts ??= new CancellationTokenSource();
+            return _lostCts.Token;
+         }
       }
    }
 
@@ -122,13 +120,6 @@ internal sealed class LeaseHandle : ILeaseHandle
       get
       {
          if (Volatile.Read(ref _state) != 0)
-         {
-            return true;
-         }
-
-         var cts = Volatile.Read(ref _lostCts);
-
-         if (cts is not null && cts.IsCancellationRequested)
          {
             return true;
          }
@@ -146,9 +137,7 @@ internal sealed class LeaseHandle : ILeaseHandle
             return TimeSpan.Zero;
          }
 
-         var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
-         var remainingTicks = Interlocked.Read(ref _expiresAtUtcTicks) - _safetyMargin.Ticks - nowTicks;
-         return remainingTicks > 0 ? TimeSpan.FromTicks(remainingTicks) : TimeSpan.Zero;
+         return ComputeRemainingTime();
       }
    }
 
@@ -157,11 +146,6 @@ internal sealed class LeaseHandle : ILeaseHandle
 
    public async ValueTask<VoidResult<LeaseError>> RenewAsync(TimeSpan? extension = null, CancellationToken ct = default)
    {
-      if (Volatile.Read(ref _state) != 0)
-      {
-         return new(LeaseError.LeaseLost(Resource));
-      }
-
       var renewTtl = extension ?? _ttl;
       var ttlValidation = LeaseValidation.ValidateTtl(renewTtl);
 
@@ -170,78 +154,145 @@ internal sealed class LeaseHandle : ILeaseHandle
          return ttlValidation;
       }
 
-      var currentToken = FencingToken;
-      var result = await _store.RenewAsync(Resource, LeaseId, currentToken, renewTtl, ct).ConfigureAwait(false);
-      var kindName = Resource.Kind.ToFastString();
-
-      if (result.Failed)
+      if (Volatile.Read(ref _state) != 0)
       {
-         LeaseMetrics.RecordRenewal(kindName, succeeded: false);
-         SignalLost(result.Error.Code);
-         return new(result.Error);
+         return new(LeaseError.LeaseLost(Resource));
       }
 
-      Interlocked.Exchange(ref _expiresAtUtcTicks, result.Success.UtcTicks);
-      LeaseMetrics.RecordRenewal(kindName, succeeded: true);
-      _emitEvent(LeaseEventKind.Renewed, Resource, Mode, currentToken, TimeSpan.Zero, null);
-      return new();
+      await _opGate.WaitAsync(ct).ConfigureAwait(false);
+
+      try
+      {
+         if (Volatile.Read(ref _state) != 0)
+         {
+            return new(LeaseError.LeaseLost(Resource));
+         }
+
+         var currentToken = FencingToken;
+         var result = await _store.RenewAsync(Resource, LeaseId, currentToken, renewTtl, ct).ConfigureAwait(false);
+         var kindName = Resource.Kind.ToFastString();
+
+         if (result.Failed)
+         {
+            LeaseMetrics.RecordRenewal(kindName, succeeded: false);
+            SignalLost(result.Error.Code, serverConfirmed: result.Error.Code == LeaseErrorCode.LeaseLost);
+            return new(result.Error);
+         }
+
+         AdvanceExpiryMonotonically(result.Success.UtcTicks);
+         RescheduleExpiryTimer();
+         LeaseMetrics.RecordRenewal(kindName, succeeded: true);
+         _emitEvent(LeaseEventKind.Renewed, Resource, Mode, currentToken, TimeSpan.Zero, null);
+         return new();
+      }
+      finally
+      {
+         _opGate.Release();
+      }
    }
 
    public async ValueTask<Result<FencingToken, LeaseError>> UpgradeToWriteAsync(TimeSpan? ttl = null, CancellationToken ct = default)
    {
+      var upgradeTtl = ttl ?? _ttl;
+      var ttlValidation = LeaseValidation.ValidateTtl(upgradeTtl);
+
+      if (ttlValidation.Failed)
+      {
+         return new(ttlValidation.Error);
+      }
+
       if (Volatile.Read(ref _state) != 0)
       {
          return new(LeaseError.LeaseLost(Resource));
       }
 
-      var upgradeTtl = ttl ?? _ttl;
-      var result = await _store.UpgradeAsync(Resource, LeaseId, FencingToken, upgradeTtl, ct).ConfigureAwait(false);
+      await _opGate.WaitAsync(ct).ConfigureAwait(false);
 
-      if (result.Failed)
+      try
       {
-         if (result.Error.Code == LeaseErrorCode.LeaseLost)
+         if (Volatile.Read(ref _state) != 0)
          {
-            SignalLost(LeaseErrorCode.LeaseLost);
+            return new(LeaseError.LeaseLost(Resource));
          }
 
-         return new(result.Error);
-      }
+         var result = await _store.UpgradeAsync(Resource, LeaseId, FencingToken, upgradeTtl, ct).ConfigureAwait(false);
 
-      var grant = result.Success;
-      Volatile.Write(ref _mode, (int)LeaseMode.Exclusive);
-      Volatile.Write(ref _fencingTokenValue, grant.FencingToken.Value);
-      Interlocked.Exchange(ref _expiresAtUtcTicks, grant.ExpiresAtUtc.UtcTicks);
-      LeaseMetrics.RecordModeTransition(Resource.Kind.ToFastString(), upgraded: true);
-      _emitEvent(LeaseEventKind.Upgraded, Resource, LeaseMode.Exclusive, grant.FencingToken, TimeSpan.Zero, null);
-      return new(grant.FencingToken);
+         if (result.Failed)
+         {
+            if (result.Error.Code == LeaseErrorCode.LeaseLost)
+            {
+               SignalLost(LeaseErrorCode.LeaseLost, serverConfirmed: true);
+            }
+
+            return new(result.Error);
+         }
+
+         var grant = result.Success;
+         Volatile.Write(ref _mode, (int)LeaseMode.Exclusive);
+         Volatile.Write(ref _fencingTokenValue, grant.FencingToken.Value);
+         AdvanceExpiryMonotonically(grant.ExpiresAtUtc.UtcTicks);
+         RescheduleExpiryTimer();
+         LeaseMetrics.RecordModeTransition(Resource.Kind.ToFastString(), upgraded: true);
+         _emitEvent(LeaseEventKind.Upgraded, Resource, LeaseMode.Exclusive, grant.FencingToken, TimeSpan.Zero, null);
+         return new(grant.FencingToken);
+      }
+      finally
+      {
+         _opGate.Release();
+      }
    }
 
    public async ValueTask<Result<FencingToken, LeaseError>> DowngradeToReadAsync(TimeSpan? ttl = null, CancellationToken ct = default)
    {
+      var downgradeTtl = ttl ?? _ttl;
+      var ttlValidation = LeaseValidation.ValidateTtl(downgradeTtl);
+
+      if (ttlValidation.Failed)
+      {
+         return new(ttlValidation.Error);
+      }
+
       if (Volatile.Read(ref _state) != 0)
       {
          return new(LeaseError.LeaseLost(Resource));
       }
 
-      var downgradeTtl = ttl ?? _ttl;
-      var result = await _store.DowngradeAsync(Resource, LeaseId, FencingToken, downgradeTtl, ct).ConfigureAwait(false);
+      FencingToken newToken;
 
-      if (result.Failed)
+      await _opGate.WaitAsync(ct).ConfigureAwait(false);
+
+      try
       {
-         if (result.Error.Code == LeaseErrorCode.LeaseLost)
+         if (Volatile.Read(ref _state) != 0)
          {
-            SignalLost(LeaseErrorCode.LeaseLost);
+            return new(LeaseError.LeaseLost(Resource));
          }
 
-         return new(result.Error);
-      }
+         var result = await _store.DowngradeAsync(Resource, LeaseId, FencingToken, downgradeTtl, ct).ConfigureAwait(false);
 
-      var grant = result.Success;
-      Volatile.Write(ref _mode, (int)LeaseMode.Read);
-      Volatile.Write(ref _fencingTokenValue, grant.FencingToken.Value);
-      Interlocked.Exchange(ref _expiresAtUtcTicks, grant.ExpiresAtUtc.UtcTicks);
-      LeaseMetrics.RecordModeTransition(Resource.Kind.ToFastString(), upgraded: false);
-      _emitEvent(LeaseEventKind.Downgraded, Resource, LeaseMode.Read, grant.FencingToken, TimeSpan.Zero, null);
+         if (result.Failed)
+         {
+            if (result.Error.Code == LeaseErrorCode.LeaseLost)
+            {
+               SignalLost(LeaseErrorCode.LeaseLost, serverConfirmed: true);
+            }
+
+            return new(result.Error);
+         }
+
+         var grant = result.Success;
+         newToken = grant.FencingToken;
+         Volatile.Write(ref _mode, (int)LeaseMode.Read);
+         Volatile.Write(ref _fencingTokenValue, newToken.Value);
+         AdvanceExpiryMonotonically(grant.ExpiresAtUtc.UtcTicks);
+         RescheduleExpiryTimer();
+         LeaseMetrics.RecordModeTransition(Resource.Kind.ToFastString(), upgraded: false);
+         _emitEvent(LeaseEventKind.Downgraded, Resource, LeaseMode.Read, newToken, TimeSpan.Zero, null);
+      }
+      finally
+      {
+         _opGate.Release();
+      }
 
       try
       {
@@ -251,27 +302,52 @@ internal sealed class LeaseHandle : ILeaseHandle
       {
       }
 
-      return new(grant.FencingToken);
+      return new(newToken);
    }
 
    public async ValueTask<VoidResult<LeaseError>> ReleaseAsync(CancellationToken ct = default)
    {
-      if (Interlocked.CompareExchange(ref _state, 1, 0) != 0)
+      var priorState = Interlocked.CompareExchange(ref _state, 1, 0);
+
+      if (priorState == 1)
       {
          return new();
       }
 
-      await StopHeartbeatAsync().ConfigureAwait(false);
+      if (priorState == 2)
+      {
+         await StopHeartbeatAsync().ConfigureAwait(false);
+         await DisposeExpiryTimerAsync().ConfigureAwait(false);
+         await TryBestEffortServerReleaseAfterClientLossAsync().ConfigureAwait(false);
+         return new();
+      }
 
-      var currentToken = FencingToken;
-      var result = await _store.ReleaseAsync(Resource, LeaseId, currentToken, ct).ConfigureAwait(false);
+      await StopHeartbeatAsync().ConfigureAwait(false);
+      await DisposeExpiryTimerAsync().ConfigureAwait(false);
+
+      VoidResult<LeaseError> result;
+      FencingToken currentToken;
+      LeaseMode currentMode;
+
+      await _opGate.WaitAsync(ct).ConfigureAwait(false);
+
+      try
+      {
+         currentToken = FencingToken;
+         currentMode = Mode;
+         result = await _store.ReleaseAsync(Resource, LeaseId, currentToken, ct).ConfigureAwait(false);
+      }
+      finally
+      {
+         _opGate.Release();
+      }
 
       CancelLostCtsQuietly();
 
       if (result.IsSuccess)
       {
          LeaseMetrics.RecordRelease(Resource.Kind.ToFastString());
-         _emitEvent(LeaseEventKind.Released, Resource, Mode, currentToken, TimeSpan.Zero, null);
+         _emitEvent(LeaseEventKind.Released, Resource, currentMode, currentToken, TimeSpan.Zero, null);
 
          try
          {
@@ -279,12 +355,11 @@ internal sealed class LeaseHandle : ILeaseHandle
          }
          catch
          {
-            // ignored
          }
       }
       else
       {
-         _emitEvent(LeaseEventKind.Lost, Resource, Mode, currentToken, TimeSpan.Zero, result.Error.Code);
+         _emitEvent(LeaseEventKind.Lost, Resource, currentMode, currentToken, TimeSpan.Zero, result.Error.Code);
       }
 
       return result;
@@ -303,8 +378,33 @@ internal sealed class LeaseHandle : ILeaseHandle
       }
       finally
       {
+         await StopHeartbeatAsync().ConfigureAwait(false);
+         await DisposeExpiryTimerAsync().ConfigureAwait(false);
          _heartbeatCts?.Dispose();
-         Volatile.Read(ref _lostCts)?.Dispose();
+
+         CancellationTokenSource? toDispose;
+
+         lock (_lostGate)
+         {
+            toDispose = _lostCts;
+            _lostCts = null;
+         }
+
+         if (toDispose is not null)
+         {
+            try
+            {
+               if (!toDispose.IsCancellationRequested)
+               {
+                  toDispose.Cancel();
+               }
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            toDispose.Dispose();
+         }
       }
    }
 
@@ -317,26 +417,45 @@ internal sealed class LeaseHandle : ILeaseHandle
       {
          while (!ct.IsCancellationRequested && Volatile.Read(ref _state) == 0)
          {
-            var hardDeadline = RemainingTime;
+            var hardDeadline = ComputeRemainingTime();
 
             if (hardDeadline <= TimeSpan.Zero)
             {
-               SignalLost(LeaseErrorCode.LeaseLost);
+               SignalLost(LeaseErrorCode.LeaseLost, serverConfirmed: false);
                return;
             }
 
             var wait = hardDeadline < interval ? hardDeadline : interval;
-            await Task.Delay(wait, _timeProvider, ct).ConfigureAwait(false);
+            await Task.Delay(ClampTimerDelay(wait), _timeProvider, ct).ConfigureAwait(false);
 
             if (ct.IsCancellationRequested || Volatile.Read(ref _state) != 0)
             {
                return;
             }
 
-            var renew = await RenewAsync(_ttl, ct).ConfigureAwait(false);
+            var remainingBeforeRenew = ComputeRemainingTime();
 
-            if (renew.Failed)
+            if (remainingBeforeRenew <= TimeSpan.Zero)
             {
+               SignalLost(LeaseErrorCode.LeaseLost, serverConfirmed: false);
+               return;
+            }
+
+            using var deadlineCts = new CancellationTokenSource(ClampTimerDelay(remainingBeforeRenew), _timeProvider);
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, deadlineCts.Token);
+
+            try
+            {
+               var renew = await RenewAsync(_ttl, linkedCts.Token).ConfigureAwait(false);
+
+               if (renew.Failed)
+               {
+                  return;
+               }
+            }
+            catch (OperationCanceledException) when (deadlineCts.IsCancellationRequested && !ct.IsCancellationRequested)
+            {
+               SignalLost(LeaseErrorCode.LeaseLost, serverConfirmed: false);
                return;
             }
          }
@@ -346,12 +465,55 @@ internal sealed class LeaseHandle : ILeaseHandle
       }
       catch
       {
-         SignalLost(LeaseErrorCode.StoreUnavailable);
+         SignalLost(LeaseErrorCode.StoreUnavailable, serverConfirmed: false);
       }
    }
 
-   private void SignalLost(LeaseErrorCode errorCode)
+   private void OnExpiryTimerElapsed()
    {
+      if (Volatile.Read(ref _state) != 0 || Volatile.Read(ref _disposed) != 0)
+      {
+         return;
+      }
+
+      var remaining = ComputeRemainingTime();
+
+      if (remaining > TimeSpan.Zero)
+      {
+         RescheduleExpiryTimer();
+         return;
+      }
+
+      SignalLost(LeaseErrorCode.LeaseLost, serverConfirmed: false);
+   }
+
+   private void RescheduleExpiryTimer()
+   {
+      if (_expiryTimer is null || Volatile.Read(ref _state) != 0 || Volatile.Read(ref _disposed) != 0)
+      {
+         return;
+      }
+
+      var remaining = ComputeRemainingTime();
+
+      try
+      {
+         _expiryTimer.Change(
+            remaining > TimeSpan.Zero ? ClampTimerDelay(remaining) : TimeSpan.Zero,
+            Timeout.InfiniteTimeSpan);
+      }
+      catch (ObjectDisposedException)
+      {
+      }
+   }
+
+   private void SignalLost(LeaseErrorCode errorCode, bool serverConfirmed)
+   {
+      if (serverConfirmed)
+      {
+         Volatile.Write(ref _serverConfirmedLost, 1);
+      }
+
       if (Interlocked.CompareExchange(ref _state, 2, 0) != 0)
       {
          return;
@@ -364,7 +526,12 @@ internal sealed class LeaseHandle : ILeaseHandle
 
    private void CancelLostCtsQuietly()
    {
-      var cts = Volatile.Read(ref _lostCts);
+      CancellationTokenSource? cts;
+
+      lock (_lostGate)
+      {
+         cts = _lostCts;
+      }
 
       if (cts is not null)
       {
@@ -375,6 +542,36 @@ internal sealed class LeaseHandle : ILeaseHandle
          catch (ObjectDisposedException)
          {
          }
+      }
+   }
+
+   private async ValueTask TryBestEffortServerReleaseAfterClientLossAsync()
+   {
+      if (Interlocked.Exchange(ref _serverConfirmedLost, 1) != 0)
+      {
+         return;
+      }
+
+      try
+      {
+         await _opGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+
+         try
+         {
+            var released = await _store.ReleaseAsync(Resource, LeaseId, FencingToken, CancellationToken.None).ConfigureAwait(false);
+
+            if (released.IsSuccess)
+            {
+               await _notificationBus.PublishReleasedAsync(Resource, CancellationToken.None).ConfigureAwait(false);
+            }
+         }
+         finally
+         {
+            _opGate.Release();
+         }
+      }
+      catch
+      {
       }
    }
 
@@ -397,5 +594,54 @@ internal sealed class LeaseHandle : ILeaseHandle
       catch (OperationCanceledException)
       {
       }
+      catch (ObjectDisposedException)
+      {
+      }
    }
+
+   private async ValueTask DisposeExpiryTimerAsync()
+   {
+      if (_expiryTimer is null)
+      {
+         return;
+      }
+
+      try
+      {
+         await _expiryTimer.DisposeAsync().ConfigureAwait(false);
+      }
+      catch (ObjectDisposedException)
+      {
+      }
+   }
+
+   private TimeSpan ComputeRemainingTime()
+   {
+      var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
+      var expiresTicks = Interlocked.Read(ref _expiresAtUtcTicks);
+      var effectiveExpiryTicks = expiresTicks - _safetyMargin.Ticks;
+      var remainingTicks = effectiveExpiryTicks - nowTicks;
+      return remainingTicks > 0 ? TimeSpan.FromTicks(remainingTicks) : TimeSpan.Zero;
+   }
+
+   private void AdvanceExpiryMonotonically(long candidateTicks)
+   {
+      while (true)
+      {
+         var current = Interlocked.Read(ref _expiresAtUtcTicks);
+
+         if (candidateTicks <= current)
+         {
+            return;
+         }
+
+         if (Interlocked.CompareExchange(ref _expiresAtUtcTicks, candidateTicks, current) == current)
+         {
+            return;
+         }
+      }
+   }
+
+   private static TimeSpan ClampTimerDelay(TimeSpan delay)
+      => delay > MaxTimerDueTime ? MaxTimerDueTime : delay;
 }

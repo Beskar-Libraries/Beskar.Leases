@@ -4,8 +4,11 @@ namespace Beskar.Leases.Execution;
 
 internal sealed class MultiLeaseHandle : IMultiLeaseHandle
 {
+   private static readonly CancellationToken CanceledToken = new(canceled: true);
+
    private readonly ILeaseHandle[] _leases;
-   private readonly CancellationTokenSource _linkedLostCts;
+   private readonly Lock _lostGate = new();
+   private CancellationTokenSource? _linkedLostCts;
    private int _disposed;
 
    public MultiLeaseHandle(ILeaseHandle[] leases)
@@ -24,9 +27,50 @@ internal sealed class MultiLeaseHandle : IMultiLeaseHandle
 
    public IReadOnlyList<ILeaseHandle> Leases => _leases;
 
-   public CancellationToken LostToken => _linkedLostCts.Token;
+   public CancellationToken LostToken
+   {
+      get
+      {
+         lock (_lostGate)
+         {
+            if (Volatile.Read(ref _disposed) != 0 || _linkedLostCts is null)
+            {
+               return CanceledToken;
+            }
 
-   public bool IsLost => Volatile.Read(ref _disposed) != 0 || _linkedLostCts.IsCancellationRequested;
+            return _linkedLostCts.Token;
+         }
+      }
+   }
+
+   public bool IsLost
+   {
+      get
+      {
+         if (Volatile.Read(ref _disposed) != 0)
+         {
+            return true;
+         }
+
+         lock (_lostGate)
+         {
+            if (_linkedLostCts is null || _linkedLostCts.IsCancellationRequested)
+            {
+               return true;
+            }
+         }
+
+         for (var i = 0; i < _leases.Length; i++)
+         {
+            if (_leases[i].IsLost)
+            {
+               return true;
+            }
+         }
+
+         return false;
+      }
+   }
 
    public async ValueTask DisposeAsync()
    {
@@ -43,10 +87,17 @@ internal sealed class MultiLeaseHandle : IMultiLeaseHandle
          }
          catch
          {
-            // ignored
          }
       }
 
-      _linkedLostCts.Dispose();
+      CancellationTokenSource? cts;
+
+      lock (_lostGate)
+      {
+         cts = _linkedLostCts;
+         _linkedLostCts = null;
+      }
+
+      cts?.Dispose();
    }
 }

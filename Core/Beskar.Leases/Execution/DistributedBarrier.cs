@@ -13,6 +13,8 @@ namespace Beskar.Leases.Execution;
 /// </summary>
 public sealed class DistributedBarrier : IDistributedBarrier
 {
+   private const string ScopePrefix = "barrier.";
+
    private readonly ILeaseManager _manager;
    private readonly TimeProvider _timeProvider;
    private readonly TimeSpan _pollInterval;
@@ -27,6 +29,13 @@ public sealed class DistributedBarrier : IDistributedBarrier
    {
       ArgumentNullException.ThrowIfNull(manager);
       ArgumentException.ThrowIfNullOrWhiteSpace(name);
+
+      var scopeValidation = LeaseValidation.ValidateResource(LeaseResource.Custom($"{ScopePrefix}{name}", "phase.0.arrivals"));
+
+      if (scopeValidation.Failed)
+      {
+         throw new ArgumentException(scopeValidation.Error.Message, nameof(name));
+      }
 
       if (participantCount < 1)
       {
@@ -58,8 +67,11 @@ public sealed class DistributedBarrier : IDistributedBarrier
       }
 
       var phaseKey = phase.ToString(CultureInfo.InvariantCulture);
-      var arrivalResource = LeaseResource.Custom($"barrier:{Name}", $"phase:{phaseKey}:arrivals");
-      var leaseTtl = timeout + TimeSpan.FromSeconds(10);
+      var scope = $"{ScopePrefix}{Name}";
+      var arrivalResource = LeaseResource.Custom(scope, $"phase.{phaseKey}.arrivals");
+      var trippedResource = LeaseResource.Custom(scope, $"phase.{phaseKey}.tripped");
+      var leaseTtl = AddTimeSpanSaturating(timeout, TimeSpan.FromSeconds(10));
+      var deadlineTicks = AddTicksSaturating(_timeProvider.GetUtcNow().UtcTicks, timeout.Ticks);
 
       var acquire = await _manager.AcquireAsync(
          arrivalResource,
@@ -74,7 +86,6 @@ public sealed class DistributedBarrier : IDistributedBarrier
       }
 
       var arrivalHandle = acquire.Success;
-      var deadlineTicks = _timeProvider.GetUtcNow().UtcTicks + timeout.Ticks;
 
       try
       {
@@ -89,6 +100,20 @@ public sealed class DistributedBarrier : IDistributedBarrier
             }
 
             if (inspected.Success.Count >= ParticipantCount)
+            {
+               _ = await _manager.TryAcquireAsync(
+                  trippedResource,
+                  LeaseMode.Read,
+                  1,
+                  new LeaseAcquireOptions(Ttl: leaseTtl, AutoRenew: false),
+                  CancellationToken.None).ConfigureAwait(false);
+
+               return new(arrivalHandle.FencingToken);
+            }
+
+            var tripped = await _manager.InspectAsync(trippedResource, ct).ConfigureAwait(false);
+
+            if (tripped.IsSuccess && tripped.Success!.Count > 0)
             {
                return new(arrivalHandle.FencingToken);
             }
@@ -114,5 +139,16 @@ public sealed class DistributedBarrier : IDistributedBarrier
          await arrivalHandle.DisposeAsync().ConfigureAwait(false);
          throw;
       }
+   }
+
+   private static TimeSpan AddTimeSpanSaturating(TimeSpan baseDuration, TimeSpan extra)
+      => extra.Ticks >= TimeSpan.MaxValue.Ticks - baseDuration.Ticks
+         ? TimeSpan.MaxValue
+         : baseDuration + extra;
+
+   private static long AddTicksSaturating(long nowTicks, long deltaTicks)
+   {
+      var maxTicks = DateTimeOffset.MaxValue.UtcTicks;
+      return deltaTicks >= maxTicks - nowTicks ? maxTicks : nowTicks + deltaTicks;
    }
 }
