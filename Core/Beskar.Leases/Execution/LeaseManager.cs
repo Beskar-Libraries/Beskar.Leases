@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using Beskar.Leases.Contracts.Enums;
 using Beskar.Leases.Contracts.Interfaces;
@@ -25,7 +24,7 @@ public sealed class LeaseManager : ILeaseManager
    private readonly Lock _observerGate = new();
    private readonly List<ILeaseObserver> _observers = [];
    private readonly ILeaseObserver[] _ownedObservers;
-   private readonly AsyncLocal<ConcurrentDictionary<LeaseResource, ReentrantLeaseEntry>?> _reentrantFlow = new();
+   private readonly AsyncLocal<ReentrantFlowScope?> _reentrantFlow = new();
    private readonly bool _ownsStore;
    private readonly bool _ownsNotificationBus;
    private ILeaseObserver[] _observerSnapshot;
@@ -108,19 +107,21 @@ public sealed class LeaseManager : ILeaseManager
          return ValueTask.FromResult<Result<ILeaseHandle, LeaseError>>(new(ttlValidation.Error));
       }
 
-      ConcurrentDictionary<LeaseResource, ReentrantLeaseEntry>? flowMap = null;
+      ReentrantFlowScope? flowScope = null;
 
-      if (options.AllowReentry)
+      if (options.AllowReentry && mode != LeaseMode.Semaphore)
       {
-         flowMap = EnsureFlowMap();
+         var currentScope = _reentrantFlow.Value;
 
-         if (TryReenter(flowMap, resource, mode, out var reentrantHandle))
+         if (TryReenter(currentScope, resource, mode, out var reentrantHandle))
          {
             return ValueTask.FromResult<Result<ILeaseHandle, LeaseError>>(new(reentrantHandle!));
          }
+
+         flowScope = CreateChildFlowScope(ownedCapacity: 1);
       }
 
-      return TryAcquireWithFlowMapAsync(resource, mode, maxConcurrency, resolvedTtl, options, flowMap, ct);
+      return TryAcquireWithFlowScopeAsync(resource, mode, maxConcurrency, resolvedTtl, options, flowScope, slotIndex: 0, ct);
    }
 
    /// <inheritdoc />
@@ -152,19 +153,21 @@ public sealed class LeaseManager : ILeaseManager
          return ValueTask.FromResult<Result<ILeaseHandle, LeaseError>>(new(timeoutValidation.Error));
       }
 
-      ConcurrentDictionary<LeaseResource, ReentrantLeaseEntry>? flowMap = null;
+      ReentrantFlowScope? flowScope = null;
 
-      if (options.AllowReentry)
+      if (options.AllowReentry && mode != LeaseMode.Semaphore)
       {
-         flowMap = EnsureFlowMap();
+         var currentScope = _reentrantFlow.Value;
 
-         if (TryReenter(flowMap, resource, mode, out var reentrantHandle))
+         if (TryReenter(currentScope, resource, mode, out var reentrantHandle))
          {
             return ValueTask.FromResult<Result<ILeaseHandle, LeaseError>>(new(reentrantHandle!));
          }
+
+         flowScope = CreateChildFlowScope(ownedCapacity: 1);
       }
 
-      return AcquireWithFlowMapAsync(resource, mode, maxConcurrency, resolvedTtl, resolvedTimeout, options, flowMap, ct);
+      return AcquireWithFlowScopeAsync(resource, mode, maxConcurrency, resolvedTtl, resolvedTimeout, options, flowScope, slotIndex: 0, ct);
    }
 
    /// <inheritdoc />
@@ -201,8 +204,8 @@ public sealed class LeaseManager : ILeaseManager
          return ValueTask.FromResult<Result<IMultiLeaseHandle, LeaseError>>(new(timeoutValidation.Error));
       }
 
-      var flowMap = options.AllowReentry ? EnsureFlowMap() : null;
-      return AcquireAllCoreAsync(resources, resolvedTtl, resolvedTimeout, options, flowMap, ct);
+      var flowScope = options.AllowReentry ? CreateChildFlowScope(ownedCapacity: resources.Count) : null;
+      return AcquireAllCoreAsync(resources, resolvedTtl, resolvedTimeout, options, flowScope, ct);
    }
 
    /// <inheritdoc />
@@ -379,17 +382,18 @@ public sealed class LeaseManager : ILeaseManager
       }
    }
 
-   private ValueTask<Result<ILeaseHandle, LeaseError>> AcquireWithFlowMapAsync(
+   private ValueTask<Result<ILeaseHandle, LeaseError>> AcquireWithFlowScopeAsync(
       LeaseResource resource,
       LeaseMode mode,
       int maxConcurrency,
       TimeSpan resolvedTtl,
       TimeSpan resolvedTimeout,
       LeaseAcquireOptions options,
-      ConcurrentDictionary<LeaseResource, ReentrantLeaseEntry>? flowMap,
+      ReentrantFlowScope? flowScope,
+      int slotIndex,
       CancellationToken ct)
    {
-      var firstAttempt = TryAcquireWithFlowMapAsync(resource, mode, maxConcurrency, resolvedTtl, options, flowMap, ct);
+      var firstAttempt = TryAcquireWithFlowScopeAsync(resource, mode, maxConcurrency, resolvedTtl, options, flowScope, slotIndex, ct);
 
       if (firstAttempt.IsCompletedSuccessfully)
       {
@@ -400,10 +404,10 @@ public sealed class LeaseManager : ILeaseManager
             return ValueTask.FromResult(firstResult);
          }
 
-         return AcquireWaitLoopAsync(resource, mode, maxConcurrency, resolvedTtl, resolvedTimeout, options, flowMap, ct);
+         return AcquireWaitLoopAsync(resource, mode, maxConcurrency, resolvedTtl, resolvedTimeout, options, flowScope, slotIndex, ct);
       }
 
-      return AcquireFromPendingFirstAttemptAsync(firstAttempt, resource, mode, maxConcurrency, resolvedTtl, resolvedTimeout, options, flowMap, ct);
+      return AcquireFromPendingFirstAttemptAsync(firstAttempt, resource, mode, maxConcurrency, resolvedTtl, resolvedTimeout, options, flowScope, slotIndex, ct);
    }
 
    private async ValueTask<Result<IMultiLeaseHandle, LeaseError>> AcquireAllCoreAsync(
@@ -411,7 +415,7 @@ public sealed class LeaseManager : ILeaseManager
       TimeSpan resolvedTtl,
       TimeSpan resolvedTimeout,
       LeaseAcquireOptions options,
-      ConcurrentDictionary<LeaseResource, ReentrantLeaseEntry>? flowMap,
+      ReentrantFlowScope? flowScope,
       CancellationToken ct)
    {
       var seen = new HashSet<LeaseResource>(resources.Count);
@@ -435,6 +439,7 @@ public sealed class LeaseManager : ILeaseManager
          : AddTicksSaturating(_timeProvider.GetUtcNow().UtcTicks, resolvedTimeout.Ticks);
 
       var acquired = new List<ILeaseHandle>(distinct.Count);
+      var nextSlot = 0;
 
       try
       {
@@ -486,21 +491,28 @@ public sealed class LeaseManager : ILeaseManager
             {
                Result<ILeaseHandle, LeaseError> result;
 
-               if (flowMap is not null && TryReenter(flowMap, distinct[i], LeaseMode.Exclusive, out var reentrant))
+               if (flowScope is not null && TryReenter(flowScope, distinct[i], LeaseMode.Exclusive, out var reentrant))
                {
                   result = new(reentrant!);
                }
                else
                {
-                  result = await AcquireWithFlowMapAsync(
+                  var assignedSlot = nextSlot;
+                  result = await AcquireWithFlowScopeAsync(
                      distinct[i],
                      LeaseMode.Exclusive,
                      1,
                      resolvedTtl,
                      stepTimeout,
                      options,
-                     flowMap,
+                     flowScope,
+                     assignedSlot,
                      stepToken).ConfigureAwait(false);
+
+                  if (result.IsSuccess && flowScope is not null)
+                  {
+                     nextSlot++;
+                  }
                }
 
                if (result.Failed)
@@ -538,27 +550,29 @@ public sealed class LeaseManager : ILeaseManager
       }
    }
 
-   private ValueTask<Result<ILeaseHandle, LeaseError>> TryAcquireWithFlowMapAsync(
+   private ValueTask<Result<ILeaseHandle, LeaseError>> TryAcquireWithFlowScopeAsync(
       LeaseResource resource,
       LeaseMode mode,
       int maxConcurrency,
       TimeSpan resolvedTtl,
       LeaseAcquireOptions options,
-      ConcurrentDictionary<LeaseResource, ReentrantLeaseEntry>? flowMap,
+      ReentrantFlowScope? flowScope,
+      int slotIndex,
       CancellationToken ct)
    {
       var autoRenew = options.AutoRenew ?? _options.AutoRenew;
       var leaseId = NextLeaseId();
+      var acquireStartClockTicks = LeaseHandle.CaptureLocalClockTicks(_timeProvider);
       var request = new LeaseAcquireRequest(resource, mode, _options.OwnerId, leaseId, resolvedTtl, maxConcurrency, options.Metadata);
 
       var task = _store.TryAcquireAsync(request, ct);
 
       if (task.IsCompletedSuccessfully)
       {
-         return ValueTask.FromResult(FinalizeTryAcquire(task.Result, resource, mode, resolvedTtl, autoRenew, flowMap));
+         return ValueTask.FromResult(FinalizeTryAcquire(task.Result, resource, mode, resolvedTtl, autoRenew, acquireStartClockTicks, flowScope, slotIndex));
       }
 
-      return AwaitTryAcquireAsync(task, resource, mode, resolvedTtl, autoRenew, flowMap);
+      return AwaitTryAcquireAsync(task, resource, mode, resolvedTtl, autoRenew, acquireStartClockTicks, flowScope, slotIndex);
    }
 
    private async ValueTask<Result<ILeaseHandle, LeaseError>> AcquireFromPendingFirstAttemptAsync(
@@ -569,7 +583,8 @@ public sealed class LeaseManager : ILeaseManager
       TimeSpan resolvedTtl,
       TimeSpan resolvedTimeout,
       LeaseAcquireOptions options,
-      ConcurrentDictionary<LeaseResource, ReentrantLeaseEntry>? flowMap,
+      ReentrantFlowScope? flowScope,
+      int slotIndex,
       CancellationToken ct)
    {
       var firstAttempt = await firstAttemptTask.ConfigureAwait(false);
@@ -579,7 +594,7 @@ public sealed class LeaseManager : ILeaseManager
          return firstAttempt;
       }
 
-      return await AcquireWaitLoopAsync(resource, mode, maxConcurrency, resolvedTtl, resolvedTimeout, options, flowMap, ct).ConfigureAwait(false);
+      return await AcquireWaitLoopAsync(resource, mode, maxConcurrency, resolvedTtl, resolvedTimeout, options, flowScope, slotIndex, ct).ConfigureAwait(false);
    }
 
    private async ValueTask<Result<ILeaseHandle, LeaseError>> AcquireWaitLoopAsync(
@@ -589,7 +604,8 @@ public sealed class LeaseManager : ILeaseManager
       TimeSpan resolvedTtl,
       TimeSpan acquireTimeout,
       LeaseAcquireOptions options,
-      ConcurrentDictionary<LeaseResource, ReentrantLeaseEntry>? flowMap,
+      ReentrantFlowScope? flowScope,
+      int slotIndex,
       CancellationToken ct)
    {
       var startTimestamp = _timeProvider.GetTimestamp();
@@ -607,6 +623,7 @@ public sealed class LeaseManager : ILeaseManager
          : AddTicksSaturating(_timeProvider.GetUtcNow().UtcTicks, acquireTimeout.Ticks);
       var pollDelayMs = Math.Max(1.0, _options.PollingInterval.TotalMilliseconds);
       var maxPollMs = Math.Max(pollDelayMs, _options.MaxPollingInterval.TotalMilliseconds);
+      var useMonotonic = ReferenceEquals(_timeProvider, TimeProvider.System);
 
       while (true)
       {
@@ -636,12 +653,56 @@ public sealed class LeaseManager : ILeaseManager
          if (_store is IWaitableLeaseStore waitable)
          {
             var storeWait = TimeSpan.FromMilliseconds(Math.Min(remaining.TotalMilliseconds, maxPollMs));
-            await waitable.WaitForReleaseAsync(resource, storeWait, mode, ct).ConfigureAwait(false);
+            var beforeWait = LeaseHandle.CaptureLocalClockTicks(_timeProvider);
+            var signaled = false;
+
+            try
+            {
+               signaled = await waitable.WaitForReleaseAsync(resource, storeWait, mode, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException && !ct.IsCancellationRequested)
+            {
+               signaled = false;
+            }
+
+            if (!signaled && DidReturnImmediatelyWithoutWaiting(beforeWait, storeWait, useMonotonic))
+            {
+               var fallbackMs = Math.Min(remaining.TotalMilliseconds, pollDelayMs);
+
+               if (fallbackMs > 0)
+               {
+                  await Task.Delay(TimeSpan.FromMilliseconds(fallbackMs), _timeProvider, ct).ConfigureAwait(false);
+               }
+
+               pollDelayMs = Math.Min(maxPollMs, pollDelayMs * 1.5);
+            }
          }
          else if (_notificationBus is not NullLeaseNotificationBus)
          {
             var busWait = TimeSpan.FromMilliseconds(Math.Min(remaining.TotalMilliseconds, maxPollMs));
-            await _notificationBus.WaitForReleaseAsync(resource, busWait, ct).ConfigureAwait(false);
+            var beforeWait = LeaseHandle.CaptureLocalClockTicks(_timeProvider);
+            var signaled = false;
+
+            try
+            {
+               signaled = await _notificationBus.WaitForReleaseAsync(resource, busWait, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException && !ct.IsCancellationRequested)
+            {
+               signaled = false;
+            }
+
+            if (!signaled && DidReturnImmediatelyWithoutWaiting(beforeWait, busWait, useMonotonic))
+            {
+               var fallbackMs = Math.Min(remaining.TotalMilliseconds, pollDelayMs);
+
+               if (fallbackMs > 0)
+               {
+                  await Task.Delay(TimeSpan.FromMilliseconds(fallbackMs), _timeProvider, ct).ConfigureAwait(false);
+               }
+
+               pollDelayMs = Math.Min(maxPollMs, pollDelayMs * 1.5);
+            }
          }
          else
          {
@@ -655,7 +716,7 @@ public sealed class LeaseManager : ILeaseManager
             pollDelayMs = Math.Min(maxPollMs, pollDelayMs * 1.5);
          }
 
-         var attempt = await TryAcquireWithFlowMapAsync(resource, mode, maxConcurrency, resolvedTtl, options, flowMap, ct).ConfigureAwait(false);
+         var attempt = await TryAcquireWithFlowScopeAsync(resource, mode, maxConcurrency, resolvedTtl, options, flowScope, slotIndex, ct).ConfigureAwait(false);
 
          if (attempt.IsSuccess)
          {
@@ -671,6 +732,21 @@ public sealed class LeaseManager : ILeaseManager
       }
    }
 
+   private bool DidReturnImmediatelyWithoutWaiting(long beforeWaitClockTicks, TimeSpan requestedWait, bool useMonotonic)
+   {
+      if (requestedWait <= TimeSpan.Zero)
+      {
+         return false;
+      }
+
+      var elapsedTicks = useMonotonic
+         ? _timeProvider.GetElapsedTime(beforeWaitClockTicks).Ticks
+         : _timeProvider.GetUtcNow().UtcTicks - beforeWaitClockTicks;
+
+      var minExpectedTicks = Math.Min(TimeSpan.TicksPerMillisecond, requestedWait.Ticks);
+      return elapsedTicks < minExpectedTicks;
+   }
+
    private void Unsubscribe(ILeaseObserver observer)
    {
       lock (_observerGate)
@@ -680,27 +756,66 @@ public sealed class LeaseManager : ILeaseManager
       }
    }
 
-   private ConcurrentDictionary<LeaseResource, ReentrantLeaseEntry> EnsureFlowMap()
+   private ReentrantFlowScope CreateChildFlowScope(int ownedCapacity)
    {
-      var existing = _reentrantFlow.Value;
+      var parent = _reentrantFlow.Value;
+      ReentrantLeaseEntry[] inherited;
 
-      if (existing is not null)
+      if (parent is null)
       {
-         return existing;
+         inherited = [];
+      }
+      else
+      {
+         List<ReentrantLeaseEntry>? live = null;
+
+         for (var i = 0; i < parent.OwnedEntries.Length; i++)
+         {
+            var entry = Volatile.Read(ref parent.OwnedEntries[i]);
+
+            if (entry is not null && Volatile.Read(ref entry.ReferenceCount) > 0 && !entry.RootHandle.IsLost)
+            {
+               live ??= [];
+               live.Add(entry);
+            }
+         }
+
+         for (var i = 0; i < parent.Inherited.Length; i++)
+         {
+            var entry = parent.Inherited[i];
+
+            if (Volatile.Read(ref entry.ReferenceCount) > 0
+               && !entry.RootHandle.IsLost
+               && (live is null || !ContainsResource(live, entry.RootHandle.Resource)))
+            {
+               live ??= [];
+               live.Add(entry);
+            }
+         }
+
+         inherited = live is null ? [] : [.. live];
       }
 
-      var created = new ConcurrentDictionary<LeaseResource, ReentrantLeaseEntry>();
-      _reentrantFlow.Value = created;
-      return created;
+      var child = new ReentrantFlowScope(inherited, ownedCapacity);
+      _reentrantFlow.Value = child;
+      return child;
    }
 
    private bool TryReenter(
-      ConcurrentDictionary<LeaseResource, ReentrantLeaseEntry> map,
+      ReentrantFlowScope? scope,
       LeaseResource resource,
       LeaseMode requestedMode,
       out ILeaseHandle? handle)
    {
-      if (map.TryGetValue(resource, out var entry))
+      if (scope is null || requestedMode == LeaseMode.Semaphore)
+      {
+         handle = null;
+         return false;
+      }
+
+      var entry = FindLiveEntry(scope, resource);
+
+      if (entry is not null)
       {
          while (true)
          {
@@ -723,12 +838,17 @@ public sealed class LeaseManager : ILeaseManager
             {
                if (entry.RootHandle.IsLost)
                {
-                  Interlocked.Decrement(ref entry.ReferenceCount);
+                  if (Interlocked.Decrement(ref entry.ReferenceCount) == 0)
+                  {
+                     entry.Detach();
+                     _ = DisposeHandleQuietlyAsync(entry.RootHandle);
+                  }
+
                   break;
                }
 
                EmitEvent(LeaseEventKind.Reentered, resource, entry.RootHandle.Mode, entry.RootHandle.FencingToken, TimeSpan.Zero, null);
-               handle = new ReentrantLeaseHandle(entry, RemoveReentrantEntry);
+               handle = new ReentrantLeaseHandle(entry);
                return true;
             }
          }
@@ -738,9 +858,59 @@ public sealed class LeaseManager : ILeaseManager
       return false;
    }
 
-   private static void RemoveReentrantEntry(LeaseResource resource, ReentrantLeaseEntry entry)
+   private static ReentrantLeaseEntry? FindLiveEntry(ReentrantFlowScope scope, LeaseResource resource)
    {
-      entry.FlowMap.TryRemove(new KeyValuePair<LeaseResource, ReentrantLeaseEntry>(resource, entry));
+      for (var i = scope.OwnedEntries.Length - 1; i >= 0; i--)
+      {
+         var candidate = Volatile.Read(ref scope.OwnedEntries[i]);
+
+         if (candidate is not null
+            && candidate.RootHandle.Resource == resource
+            && Volatile.Read(ref candidate.ReferenceCount) > 0
+            && !candidate.RootHandle.IsLost)
+         {
+            return candidate;
+         }
+      }
+
+      for (var i = 0; i < scope.Inherited.Length; i++)
+      {
+         var candidate = scope.Inherited[i];
+
+         if (candidate.RootHandle.Resource == resource
+            && Volatile.Read(ref candidate.ReferenceCount) > 0
+            && !candidate.RootHandle.IsLost)
+         {
+            return candidate;
+         }
+      }
+
+      return null;
+   }
+
+   private static bool ContainsResource(List<ReentrantLeaseEntry> entries, LeaseResource resource)
+   {
+      for (var i = 0; i < entries.Count; i++)
+      {
+         if (entries[i].RootHandle.Resource == resource)
+         {
+            return true;
+         }
+      }
+
+      return false;
+   }
+
+   private static async Task DisposeHandleQuietlyAsync(ILeaseHandle handle)
+   {
+      try
+      {
+         await handle.DisposeAsync().ConfigureAwait(false);
+      }
+      catch
+      {
+         // ignored
+      }
    }
 
    private async ValueTask<Result<ILeaseHandle, LeaseError>> AwaitTryAcquireAsync(
@@ -749,10 +919,12 @@ public sealed class LeaseManager : ILeaseManager
       LeaseMode mode,
       TimeSpan ttl,
       bool autoRenew,
-      ConcurrentDictionary<LeaseResource, ReentrantLeaseEntry>? flowMap)
+      long acquireStartClockTicks,
+      ReentrantFlowScope? flowScope,
+      int slotIndex)
    {
       var result = await pending.ConfigureAwait(false);
-      return FinalizeTryAcquire(result, resource, mode, ttl, autoRenew, flowMap);
+      return FinalizeTryAcquire(result, resource, mode, ttl, autoRenew, acquireStartClockTicks, flowScope, slotIndex);
    }
 
    private Result<ILeaseHandle, LeaseError> FinalizeTryAcquire(
@@ -761,7 +933,9 @@ public sealed class LeaseManager : ILeaseManager
       LeaseMode mode,
       TimeSpan ttl,
       bool autoRenew,
-      ConcurrentDictionary<LeaseResource, ReentrantLeaseEntry>? flowMap)
+      long acquireStartClockTicks,
+      ReentrantFlowScope? flowScope,
+      int slotIndex)
    {
       if (grantResult.Failed)
       {
@@ -789,12 +963,13 @@ public sealed class LeaseManager : ILeaseManager
          autoRenew,
          _options.RenewRatio,
          _options.ExpirySafetyMargin,
+         acquireStartClockTicks,
          _store,
          _notificationBus,
          _timeProvider,
          EmitEvent);
 
-      if (flowMap is null || mode == LeaseMode.Semaphore)
+      if (flowScope is null || mode == LeaseMode.Semaphore || slotIndex >= flowScope.OwnedEntries.Length)
       {
          return new(rootHandle);
       }
@@ -802,16 +977,13 @@ public sealed class LeaseManager : ILeaseManager
       var entry = new ReentrantLeaseEntry
       {
          RootHandle = rootHandle,
-         FlowMap = flowMap,
+         Scope = flowScope,
+         SlotIndex = slotIndex,
          ReferenceCount = 1
       };
 
-      if (!flowMap.TryAdd(resource, entry))
-      {
-         return new(rootHandle);
-      }
-
-      return new(new ReentrantLeaseHandle(entry, RemoveReentrantEntry));
+      Volatile.Write(ref flowScope.OwnedEntries[slotIndex], entry);
+      return new(new ReentrantLeaseHandle(entry));
    }
 
    private VoidResult<LeaseError> ValidateRequestedTtl(TimeSpan? requested, out TimeSpan resolved)

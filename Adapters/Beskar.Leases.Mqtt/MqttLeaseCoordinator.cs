@@ -26,6 +26,7 @@ public sealed class MqttLeaseCoordinator : IAsyncDisposable
    private readonly MqttLeaseOptions _options;
    private readonly TimeProvider _timeProvider;
    private readonly SemaphoreSlim _startGate = new(1, 1);
+   private readonly IDisposable _disconnectSub;
    private IDisposable? _receiveSub;
    private volatile bool _started;
    private int _disposed;
@@ -48,6 +49,11 @@ public sealed class MqttLeaseCoordinator : IAsyncDisposable
       _inMemoryStore = new InMemoryLeaseStore(storeOptions, _timeProvider);
       _store = _inMemoryStore;
       _ownsStore = true;
+      _disconnectSub = _client.AddDisconnectedHandler((_, _) =>
+      {
+         _started = false;
+         return ValueTask.CompletedTask;
+      });
    }
 
    /// <summary>Initializes a new <see cref="MqttLeaseCoordinator"/> backed by a caller-supplied <see cref="ILeaseStore"/>.</summary>
@@ -69,6 +75,11 @@ public sealed class MqttLeaseCoordinator : IAsyncDisposable
       _ownsStore = ownsStore;
       _options = resolved;
       _timeProvider = TimeProvider.System;
+      _disconnectSub = _client.AddDisconnectedHandler((_, _) =>
+      {
+         _started = false;
+         return ValueTask.CompletedTask;
+      });
    }
 
    /// <summary>Gets the current count of active lease holders when backed by an <see cref="InMemoryLeaseStore"/>, or <c>-1</c> for external stores.</summary>
@@ -91,13 +102,34 @@ public sealed class MqttLeaseCoordinator : IAsyncDisposable
             return;
          }
 
+         _receiveSub?.Dispose();
          _receiveSub = _client.AddMessageReceiveHandler(HandleCommandAsync);
 
          try
          {
-            await _client.SubscribeAsync(SubscribeOptions.Create()
+            var subResult = await _client.SubscribeAsync(SubscribeOptions.Create()
                .WithTopicFilter(_options.CommandTopic, QualityOfServiceType.AtLeastOnce)
                .Build(), ct).ConfigureAwait(false);
+
+            if (subResult.Failed)
+            {
+               throw new InvalidOperationException($"Failed to subscribe to MQTT lease command topic '{_options.CommandTopic}': {subResult.Error.Detail}");
+            }
+
+            var subscriptions = subResult.Success.Subscriptions;
+
+            if (subscriptions.Count == 0)
+            {
+               throw new InvalidOperationException($"MQTT broker returned no subscription acknowledgement for lease command topic '{_options.CommandTopic}'.");
+            }
+
+            for (var i = 0; i < subscriptions.Count; i++)
+            {
+               if ((byte)subscriptions[i].ReasonCode >= 0x80)
+               {
+                  throw new InvalidOperationException($"MQTT broker rejected lease command subscription with reason code {subscriptions[i].ReasonCode}.");
+               }
+            }
 
             if (Volatile.Read(ref _disposed) != 0)
             {
@@ -106,12 +138,18 @@ public sealed class MqttLeaseCoordinator : IAsyncDisposable
                return;
             }
 
+            if (!_client.IsConnected)
+            {
+               throw new InvalidOperationException("MQTT client disconnected while subscribing to lease command topic.");
+            }
+
             _started = true;
          }
          catch
          {
             _receiveSub?.Dispose();
             _receiveSub = null;
+            _started = false;
             throw;
          }
       }
@@ -133,6 +171,7 @@ public sealed class MqttLeaseCoordinator : IAsyncDisposable
 
       try
       {
+         _disconnectSub.Dispose();
          _receiveSub?.Dispose();
          _receiveSub = null;
          _started = false;

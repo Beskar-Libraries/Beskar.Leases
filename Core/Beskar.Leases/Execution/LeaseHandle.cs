@@ -15,12 +15,14 @@ internal sealed class LeaseHandle : ILeaseHandle
    private readonly ILeaseStore _store;
    private readonly ILeaseNotificationBus _notificationBus;
    private readonly TimeProvider _timeProvider;
+   private readonly bool _useMonotonicClock;
    private readonly TimeSpan _ttl;
    private readonly double _renewRatio;
    private readonly TimeSpan _safetyMargin;
    private readonly Action<LeaseEventKind, LeaseResource, LeaseMode, FencingToken, TimeSpan, LeaseErrorCode?> _emitEvent;
    private readonly SemaphoreSlim _opGate = new(1, 1);
    private readonly Lock _lostGate = new();
+   private readonly Lock _deadlineGate = new();
    private readonly ITimer? _expiryTimer;
    private readonly CancellationTokenSource? _heartbeatCts;
    private readonly Task? _heartbeatTask;
@@ -29,8 +31,11 @@ internal sealed class LeaseHandle : ILeaseHandle
    private int _mode;
    private ulong _fencingTokenValue;
    private long _expiresAtUtcTicks;
+   private long _localAnchorTicks;
+   private long _localDurationTicks;
    private int _state;
    private int _serverConfirmedLost;
+   private int _serverReleased;
    private int _disposed;
 
    public LeaseHandle(
@@ -39,6 +44,7 @@ internal sealed class LeaseHandle : ILeaseHandle
       bool autoRenew,
       double renewRatio,
       TimeSpan safetyMargin,
+      long acquireStartClockTicks,
       ILeaseStore store,
       ILeaseNotificationBus notificationBus,
       TimeProvider timeProvider,
@@ -55,12 +61,20 @@ internal sealed class LeaseHandle : ILeaseHandle
       _store = store;
       _notificationBus = notificationBus;
       _timeProvider = timeProvider;
+      _useMonotonicClock = ReferenceEquals(timeProvider, TimeProvider.System);
       _ttl = ttl;
       _renewRatio = double.IsNaN(renewRatio) || double.IsInfinity(renewRatio)
          ? 0.45
          : Math.Clamp(renewRatio, 0.2, 0.75);
       _safetyMargin = safetyMargin > TimeSpan.Zero ? safetyMargin : TimeSpan.Zero;
       _emitEvent = emitEvent;
+
+      var grantedDurationTicks = grant.ExpiresAtUtc > grant.AcquiredAtUtc
+         ? (grant.ExpiresAtUtc - grant.AcquiredAtUtc).Ticks
+         : 0L;
+
+      _localAnchorTicks = acquireStartClockTicks;
+      _localDurationTicks = grantedDurationTicks;
 
       var initialRemaining = ComputeRemainingTime();
 
@@ -144,6 +158,11 @@ internal sealed class LeaseHandle : ILeaseHandle
    public bool IsExpiringSoon(TimeSpan margin)
       => RemainingTime <= margin;
 
+   internal static long CaptureLocalClockTicks(TimeProvider timeProvider)
+      => ReferenceEquals(timeProvider, TimeProvider.System)
+         ? timeProvider.GetTimestamp()
+         : timeProvider.GetUtcNow().UtcTicks;
+
    public async ValueTask<VoidResult<LeaseError>> RenewAsync(TimeSpan? extension = null, CancellationToken ct = default)
    {
       var renewTtl = extension ?? _ttl;
@@ -168,6 +187,7 @@ internal sealed class LeaseHandle : ILeaseHandle
             return new(LeaseError.LeaseLost(Resource));
          }
 
+         var opStartClockTicks = CaptureLocalClockTicks(_timeProvider);
          var currentToken = FencingToken;
          var result = await _store.RenewAsync(Resource, LeaseId, currentToken, renewTtl, ct).ConfigureAwait(false);
          var kindName = Resource.Kind.ToFastString();
@@ -180,6 +200,7 @@ internal sealed class LeaseHandle : ILeaseHandle
          }
 
          AdvanceExpiryMonotonically(result.Success.UtcTicks);
+         AdvanceLocalDeadlineMonotonically(opStartClockTicks, renewTtl.Ticks);
          RescheduleExpiryTimer();
          LeaseMetrics.RecordRenewal(kindName, succeeded: true);
          _emitEvent(LeaseEventKind.Renewed, Resource, Mode, currentToken, TimeSpan.Zero, null);
@@ -215,6 +236,7 @@ internal sealed class LeaseHandle : ILeaseHandle
             return new(LeaseError.LeaseLost(Resource));
          }
 
+         var opStartClockTicks = CaptureLocalClockTicks(_timeProvider);
          var result = await _store.UpgradeAsync(Resource, LeaseId, FencingToken, upgradeTtl, ct).ConfigureAwait(false);
 
          if (result.Failed)
@@ -231,6 +253,7 @@ internal sealed class LeaseHandle : ILeaseHandle
          Volatile.Write(ref _mode, (int)LeaseMode.Exclusive);
          Volatile.Write(ref _fencingTokenValue, grant.FencingToken.Value);
          AdvanceExpiryMonotonically(grant.ExpiresAtUtc.UtcTicks);
+         AdvanceLocalDeadlineMonotonically(opStartClockTicks, upgradeTtl.Ticks);
          RescheduleExpiryTimer();
          LeaseMetrics.RecordModeTransition(Resource.Kind.ToFastString(), upgraded: true);
          _emitEvent(LeaseEventKind.Upgraded, Resource, LeaseMode.Exclusive, grant.FencingToken, TimeSpan.Zero, null);
@@ -268,6 +291,7 @@ internal sealed class LeaseHandle : ILeaseHandle
             return new(LeaseError.LeaseLost(Resource));
          }
 
+         var opStartClockTicks = CaptureLocalClockTicks(_timeProvider);
          var result = await _store.DowngradeAsync(Resource, LeaseId, FencingToken, downgradeTtl, ct).ConfigureAwait(false);
 
          if (result.Failed)
@@ -285,6 +309,7 @@ internal sealed class LeaseHandle : ILeaseHandle
          Volatile.Write(ref _mode, (int)LeaseMode.Read);
          Volatile.Write(ref _fencingTokenValue, newToken.Value);
          AdvanceExpiryMonotonically(grant.ExpiresAtUtc.UtcTicks);
+         AdvanceLocalDeadlineMonotonically(opStartClockTicks, downgradeTtl.Ticks);
          RescheduleExpiryTimer();
          LeaseMetrics.RecordModeTransition(Resource.Kind.ToFastString(), upgraded: false);
          _emitEvent(LeaseEventKind.Downgraded, Resource, LeaseMode.Read, newToken, TimeSpan.Zero, null);
@@ -308,12 +333,12 @@ internal sealed class LeaseHandle : ILeaseHandle
 
    public async ValueTask<VoidResult<LeaseError>> ReleaseAsync(CancellationToken ct = default)
    {
-      var priorState = Interlocked.CompareExchange(ref _state, 1, 0);
-
-      if (priorState == 1)
+      if (Volatile.Read(ref _serverReleased) != 0)
       {
          return new();
       }
+
+      var priorState = Interlocked.CompareExchange(ref _state, 1, 0);
 
       if (priorState == 2)
       {
@@ -334,9 +359,15 @@ internal sealed class LeaseHandle : ILeaseHandle
 
       try
       {
+         if (Volatile.Read(ref _serverReleased) != 0)
+         {
+            return new();
+         }
+
          currentToken = FencingToken;
          currentMode = Mode;
          result = await _store.ReleaseAsync(Resource, LeaseId, currentToken, ct).ConfigureAwait(false);
+         Volatile.Write(ref _serverReleased, 1);
       }
       finally
       {
@@ -413,7 +444,11 @@ internal sealed class LeaseHandle : ILeaseHandle
 
    private async Task RunHeartbeatLoopAsync(CancellationToken ct)
    {
-      var intervalTicks = Math.Max(TimeSpan.TicksPerMillisecond * 20, (long)(_ttl.Ticks * _renewRatio));
+      var effectiveTtlTicks = _ttl.Ticks - _safetyMargin.Ticks;
+      var targetIntervalTicks = effectiveTtlTicks > 0
+         ? (long)(effectiveTtlTicks * _renewRatio)
+         : (long)(_ttl.Ticks * _renewRatio);
+      var intervalTicks = Math.Max(TimeSpan.TicksPerMillisecond * 20, targetIntervalTicks);
       var interval = TimeSpan.FromTicks(intervalTicks);
 
       try
@@ -428,8 +463,18 @@ internal sealed class LeaseHandle : ILeaseHandle
                return;
             }
 
-            var wait = hardDeadline < interval ? hardDeadline : interval;
-            await Task.Delay(ClampTimerDelay(wait), _timeProvider, ct).ConfigureAwait(false);
+            var wait = interval;
+
+            if (hardDeadline <= wait)
+            {
+               var scaledTicks = (long)(hardDeadline.Ticks * _renewRatio);
+               wait = scaledTicks > 0 ? TimeSpan.FromTicks(scaledTicks) : TimeSpan.Zero;
+            }
+
+            if (wait > TimeSpan.Zero)
+            {
+               await Task.Delay(ClampTimerDelay(wait), _timeProvider, ct).ConfigureAwait(false);
+            }
 
             if (ct.IsCancellationRequested || Volatile.Read(ref _state) != 0)
             {
@@ -555,6 +600,7 @@ internal sealed class LeaseHandle : ILeaseHandle
    {
       if (Interlocked.Exchange(ref _serverConfirmedLost, 1) != 0)
       {
+         Volatile.Write(ref _serverReleased, 1);
          return;
       }
 
@@ -564,7 +610,13 @@ internal sealed class LeaseHandle : ILeaseHandle
 
          try
          {
+            if (Volatile.Read(ref _serverReleased) != 0)
+            {
+               return;
+            }
+
             var released = await _store.ReleaseAsync(Resource, LeaseId, FencingToken, CancellationToken.None).ConfigureAwait(false);
+            Volatile.Write(ref _serverReleased, 1);
 
             if (released.IsSuccess)
             {
@@ -627,11 +679,56 @@ internal sealed class LeaseHandle : ILeaseHandle
 
    private TimeSpan ComputeRemainingTime()
    {
-      var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
-      var expiresTicks = Interlocked.Read(ref _expiresAtUtcTicks);
-      var effectiveExpiryTicks = expiresTicks - _safetyMargin.Ticks;
-      var remainingTicks = effectiveExpiryTicks - nowTicks;
+      long anchor;
+      long durationTicks;
+
+      lock (_deadlineGate)
+      {
+         anchor = _localAnchorTicks;
+         durationTicks = _localDurationTicks;
+      }
+
+      if (durationTicks <= 0)
+      {
+         return TimeSpan.Zero;
+      }
+
+      var effectiveDurationTicks = durationTicks - _safetyMargin.Ticks;
+
+      if (effectiveDurationTicks <= 0)
+      {
+         return TimeSpan.Zero;
+      }
+
+      var elapsedTicks = _useMonotonicClock
+         ? _timeProvider.GetElapsedTime(anchor).Ticks
+         : _timeProvider.GetUtcNow().UtcTicks - anchor;
+
+      if (elapsedTicks < 0)
+      {
+         elapsedTicks = 0;
+      }
+
+      var remainingTicks = effectiveDurationTicks - elapsedTicks;
       return remainingTicks > 0 ? TimeSpan.FromTicks(remainingTicks) : TimeSpan.Zero;
+   }
+
+   private void AdvanceLocalDeadlineMonotonically(long newAnchorTicks, long newDurationTicks)
+   {
+      lock (_deadlineGate)
+      {
+         var elapsedSinceOldAnchor = _useMonotonicClock
+            ? _timeProvider.GetElapsedTime(_localAnchorTicks, newAnchorTicks).Ticks
+            : newAnchorTicks - _localAnchorTicks;
+
+         var oldRemainingAtNewAnchor = _localDurationTicks - elapsedSinceOldAnchor;
+
+         if (newDurationTicks > oldRemainingAtNewAnchor)
+         {
+            _localAnchorTicks = newAnchorTicks;
+            _localDurationTicks = newDurationTicks;
+         }
+      }
    }
 
    private void AdvanceExpiryMonotonically(long candidateTicks)

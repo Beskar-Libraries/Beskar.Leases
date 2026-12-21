@@ -209,6 +209,7 @@ public sealed class PostgresAdvisoryLeaseStore : ILeaseStore
       var lockSql = request.Mode == LeaseMode.Read ? _acquireSharedSql : _acquireExclusiveSql;
       NpgsqlConnection? conn = null;
       var handedOff = false;
+      var lockCommandSent = false;
 
       try
       {
@@ -221,6 +222,7 @@ public sealed class PostgresAdvisoryLeaseStore : ILeaseStore
 
          var rawToken = 0L;
          var nowTicks = 0L;
+         lockCommandSent = true;
 
          await using (var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
          {
@@ -233,6 +235,7 @@ public sealed class PostgresAdvisoryLeaseStore : ILeaseStore
 
          if (rawToken <= 0)
          {
+            lockCommandSent = false;
             return new(LeaseError.AlreadyHeld(request.Resource));
          }
 
@@ -281,6 +284,10 @@ public sealed class PostgresAdvisoryLeaseStore : ILeaseStore
             1,
             1));
       }
+      catch (Exception ex) when (ex is not OperationCanceledException && ct.IsCancellationRequested)
+      {
+         throw new OperationCanceledException(ex.Message, ex, ct);
+      }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
          return new(LeaseError.StoreUnavailable($"PostgreSQL advisory lock failed: {ex.Message}"));
@@ -289,7 +296,14 @@ public sealed class PostgresAdvisoryLeaseStore : ILeaseStore
       {
          if (!handedOff && conn is not null)
          {
-            await conn.DisposeAsync().ConfigureAwait(false);
+            if (lockCommandSent)
+            {
+               await UnlockAndDisposeSafeAsync(conn, request.Mode, advisoryKey).ConfigureAwait(false);
+            }
+            else
+            {
+               await conn.DisposeAsync().ConfigureAwait(false);
+            }
          }
       }
    }
@@ -343,6 +357,10 @@ public sealed class PostgresAdvisoryLeaseStore : ILeaseStore
       catch (OperationCanceledException)
       {
          throw;
+      }
+      catch (Exception ex) when (ct.IsCancellationRequested)
+      {
+         throw new OperationCanceledException(ex.Message, ex, ct);
       }
       catch (Exception)
       {
@@ -458,6 +476,17 @@ public sealed class PostgresAdvisoryLeaseStore : ILeaseStore
 
          if (rawToken < 0)
          {
+            try
+            {
+               await using var rollbackUnlock = new NpgsqlCommand("SELECT pg_advisory_unlock(@key);", held.Connection) { CommandTimeout = 5 };
+               rollbackUnlock.Parameters.AddWithValue("key", NpgsqlDbType.Bigint, held.AdvisoryKey);
+               await rollbackUnlock.ExecuteScalarAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch
+            {
+               // ignored
+            }
+
             return new(LeaseError.LeaseLost(resource));
          }
 
@@ -468,6 +497,10 @@ public sealed class PostgresAdvisoryLeaseStore : ILeaseStore
          held.ExpiresAtUtc = newExp;
 
          return new(new LeaseGrant(resource, LeaseMode.Exclusive, held.OwnerId, leaseId, newToken, held.AcquiredAtUtc, newExp, 1, 1));
+      }
+      catch (Exception ex) when (ex is not OperationCanceledException && ct.IsCancellationRequested)
+      {
+         throw new OperationCanceledException(ex.Message, ex, ct);
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
@@ -547,6 +580,10 @@ public sealed class PostgresAdvisoryLeaseStore : ILeaseStore
 
          return new(new LeaseGrant(resource, LeaseMode.Read, held.OwnerId, leaseId, newToken, held.AcquiredAtUtc, newExp, 1, 1));
       }
+      catch (Exception ex) when (ex is not OperationCanceledException && ct.IsCancellationRequested)
+      {
+         throw new OperationCanceledException(ex.Message, ex, ct);
+      }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
          return new(LeaseError.StoreUnavailable($"PostgreSQL advisory downgrade failed: {ex.Message}"));
@@ -574,9 +611,7 @@ public sealed class PostgresAdvisoryLeaseStore : ILeaseStore
       {
          if (pair.Value.Resource == resource && (string.IsNullOrEmpty(leaseId) || string.Equals(pair.Key, leaseId, StringComparison.Ordinal)))
          {
-            var released = await ReleaseAsync(resource, pair.Key, pair.Value.FencingToken, ct).ConfigureAwait(false);
-
-            if (released.IsSuccess)
+            if (await ForceReleaseHeldAsync(pair.Key, pair.Value).ConfigureAwait(false))
             {
                count++;
             }
@@ -609,9 +644,7 @@ public sealed class PostgresAdvisoryLeaseStore : ILeaseStore
       {
          if (string.Equals(pair.Value.OwnerId, ownerId, StringComparison.Ordinal))
          {
-            var released = await ReleaseAsync(pair.Value.Resource, pair.Key, pair.Value.FencingToken, ct).ConfigureAwait(false);
-
-            if (released.IsSuccess)
+            if (await ForceReleaseHeldAsync(pair.Key, pair.Value).ConfigureAwait(false))
             {
                affected.Add(pair.Value.Resource);
             }
@@ -721,12 +754,35 @@ public sealed class PostgresAdvisoryLeaseStore : ILeaseStore
 
       foreach (var pair in _held)
       {
-         await ReleaseAsync(pair.Value.Resource, pair.Key, pair.Value.FencingToken, CancellationToken.None).ConfigureAwait(false);
+         await ForceReleaseHeldAsync(pair.Key, pair.Value).ConfigureAwait(false);
       }
 
       if (_ownsDataSource)
       {
          await _dataSource.DisposeAsync().ConfigureAwait(false);
+      }
+   }
+
+   private async ValueTask<bool> ForceReleaseHeldAsync(string leaseId, PostgresAdvisoryHeldConnection held)
+   {
+      await held.Gate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+
+      try
+      {
+         if (held.Released)
+         {
+            return false;
+         }
+
+         held.Released = true;
+         _held.TryRemove(new KeyValuePair<string, PostgresAdvisoryHeldConnection>(leaseId, held));
+
+         await UnlockAndDisposeSafeAsync(held.Connection, held.Mode, held.AdvisoryKey).ConfigureAwait(false);
+         return true;
+      }
+      finally
+      {
+         held.Gate.Release();
       }
    }
 

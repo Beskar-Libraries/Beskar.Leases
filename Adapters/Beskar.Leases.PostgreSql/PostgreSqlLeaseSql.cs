@@ -81,12 +81,6 @@ public sealed class PostgreSqlLeaseSql
                    END AS expires_ticks
             FROM clk
          ),
-         pruned AS (
-            DELETE FROM {HoldersTable} h
-            USING bounds b
-            WHERE h.resource_kind = @kind AND h.resource_scope = @scope AND h.resource_key = @key
-              AND h.expires_at_ticks <= b.now_ticks
-         ),
          live AS (
             SELECT h.lease_id, h.mode, h.max_concurrency
             FROM {HoldersTable} h
@@ -109,6 +103,13 @@ public sealed class PostgreSqlLeaseSql
                          OR (@mode = 3 AND active_mode = 3 AND active_count < LEAST(active_max, @maxConc)))) AS granted
             FROM summary
          ),
+         pruned AS (
+            DELETE FROM {HoldersTable} h
+            USING bounds b, decision d
+            WHERE h.resource_kind = @kind AND h.resource_scope = @scope AND h.resource_key = @key
+              AND h.expires_at_ticks <= b.now_ticks
+              AND (NOT d.granted OR h.lease_id <> @leaseId)
+         ),
          fence AS (
             INSERT INTO {FencesTable} (resource_kind, resource_scope, resource_key, last_fencing_token)
             SELECT @kind, @scope, @key, 1 FROM decision WHERE granted
@@ -122,6 +123,14 @@ public sealed class PostgreSqlLeaseSql
             SELECT @kind, @scope, @key, @leaseId, @ownerId, @mode, f.last_fencing_token, b.now_ticks, b.expires_ticks, @maxConc, @meta
             FROM fence f
             CROSS JOIN bounds b
+            ON CONFLICT (resource_kind, resource_scope, resource_key, lease_id) DO UPDATE
+            SET owner_id = EXCLUDED.owner_id,
+                mode = EXCLUDED.mode,
+                fencing_token = EXCLUDED.fencing_token,
+                acquired_at_ticks = EXCLUDED.acquired_at_ticks,
+                expires_at_ticks = EXCLUDED.expires_at_ticks,
+                max_concurrency = EXCLUDED.max_concurrency,
+                metadata = EXCLUDED.metadata
             RETURNING fencing_token
          )
          SELECT d.granted,

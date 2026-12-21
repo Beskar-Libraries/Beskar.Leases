@@ -19,6 +19,7 @@ public sealed class MqttLeaseNotificationBus : ILeaseNotificationBus
    private readonly Lock _waiterGate = new();
    private readonly Dictionary<string, MqttReleaseWaiterEntry> _waiters = new(StringComparer.Ordinal);
    private readonly SemaphoreSlim _startGate = new(1, 1);
+   private readonly IDisposable _disconnectSub;
    private IDisposable? _receiveSub;
    private volatile bool _started;
    private int _disposed;
@@ -37,6 +38,11 @@ public sealed class MqttLeaseNotificationBus : ILeaseNotificationBus
       _client = client;
       _options = resolved;
       _timeProvider = timeProvider ?? TimeProvider.System;
+      _disconnectSub = _client.AddDisconnectedHandler((_, _) =>
+      {
+         _started = false;
+         return ValueTask.CompletedTask;
+      });
    }
 
    internal int PendingWaiterCount
@@ -67,6 +73,7 @@ public sealed class MqttLeaseNotificationBus : ILeaseNotificationBus
             return;
          }
 
+         _receiveSub?.Dispose();
          _receiveSub = _client.AddMessageReceiveHandler((ctx, _) =>
          {
             var topic = ctx.Message.Topic;
@@ -88,9 +95,29 @@ public sealed class MqttLeaseNotificationBus : ILeaseNotificationBus
 
          try
          {
-            await _client.SubscribeAsync(SubscribeOptions.Create()
+            var subResult = await _client.SubscribeAsync(SubscribeOptions.Create()
                .WithTopicFilter($"{_options.ReleaseTopicPrefix}#", QualityOfServiceType.AtMostOnce)
                .Build(), ct).ConfigureAwait(false);
+
+            if (subResult.Failed)
+            {
+               throw new InvalidOperationException($"Failed to subscribe to MQTT lease release notifications: {subResult.Error.Detail}");
+            }
+
+            var subscriptions = subResult.Success.Subscriptions;
+
+            if (subscriptions.Count == 0)
+            {
+               throw new InvalidOperationException("MQTT broker returned no subscription acknowledgement for lease release notifications.");
+            }
+
+            for (var i = 0; i < subscriptions.Count; i++)
+            {
+               if ((byte)subscriptions[i].ReasonCode >= 0x80)
+               {
+                  throw new InvalidOperationException($"MQTT broker rejected lease release notification subscription with reason code {subscriptions[i].ReasonCode}.");
+               }
+            }
 
             if (Volatile.Read(ref _disposed) != 0)
             {
@@ -99,12 +126,18 @@ public sealed class MqttLeaseNotificationBus : ILeaseNotificationBus
                return;
             }
 
+            if (!_client.IsConnected)
+            {
+               throw new InvalidOperationException("MQTT client disconnected while subscribing to lease release notifications.");
+            }
+
             _started = true;
          }
          catch
          {
             _receiveSub?.Dispose();
             _receiveSub = null;
+            _started = false;
             throw;
          }
       }
@@ -142,7 +175,14 @@ public sealed class MqttLeaseNotificationBus : ILeaseNotificationBus
 
       if (!_started)
       {
-         await StartAsync(ct).ConfigureAwait(false);
+         try
+         {
+            await StartAsync(ct).ConfigureAwait(false);
+         }
+         catch (Exception) when (!ct.IsCancellationRequested)
+         {
+            return false;
+         }
       }
 
       var topic = MqttLeaseWireProtocol.BuildReleaseTopic(_options.ReleaseTopicPrefix, resource);
@@ -219,6 +259,7 @@ public sealed class MqttLeaseNotificationBus : ILeaseNotificationBus
 
       try
       {
+         _disconnectSub.Dispose();
          _receiveSub?.Dispose();
          _receiveSub = null;
          _started = false;

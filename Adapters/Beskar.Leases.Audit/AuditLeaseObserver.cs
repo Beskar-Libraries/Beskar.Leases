@@ -20,11 +20,12 @@ public sealed class AuditLeaseObserver : ILeaseObserver, IAsyncDisposable, IDisp
    private readonly LeaseAuditOptions _options;
    private readonly Channel<LeaseAuditWorkItem> _channel;
    private readonly Channel<LeaseAuditWorkItem> _criticalChannel;
-   private readonly SemaphoreSlim _itemAvailable = new(0);
+   private readonly SemaphoreSlim _itemAvailable = new(0, 1);
    private readonly Task _drainTask;
    private long _totalRecorded;
    private long _totalDropped;
    private long _totalFailed;
+   private int _signalPending;
    private int _disposed;
 
    /// <summary>Initializes a new <see cref="AuditLeaseObserver"/>.</summary>
@@ -112,7 +113,7 @@ public sealed class AuditLeaseObserver : ILeaseObserver, IAsyncDisposable, IDisp
       if (_channel.Writer.TryWrite(workItem)
           || (IsCriticalEvent(leaseEvent.Kind) && _criticalChannel.Writer.TryWrite(workItem)))
       {
-         _itemAvailable.Release();
+         SignalItemAvailable();
          return;
       }
 
@@ -151,7 +152,7 @@ public sealed class AuditLeaseObserver : ILeaseObserver, IAsyncDisposable, IDisp
       try
       {
          await _channel.Writer.WriteAsync(item, ct).ConfigureAwait(false);
-         _itemAvailable.Release();
+         SignalItemAvailable();
       }
       catch (ChannelClosedException)
       {
@@ -169,7 +170,7 @@ public sealed class AuditLeaseObserver : ILeaseObserver, IAsyncDisposable, IDisp
       {
          _criticalChannel.Writer.TryComplete();
          _channel.Writer.TryComplete();
-         _itemAvailable.Release();
+         SignalItemAvailable();
       }
 
       await _drainTask.ConfigureAwait(false);
@@ -182,10 +183,18 @@ public sealed class AuditLeaseObserver : ILeaseObserver, IAsyncDisposable, IDisp
       {
          _criticalChannel.Writer.TryComplete();
          _channel.Writer.TryComplete();
-         _itemAvailable.Release();
+         SignalItemAvailable();
       }
 
       _drainTask.GetAwaiter().GetResult();
+   }
+
+   private void SignalItemAvailable()
+   {
+      if (Interlocked.Exchange(ref _signalPending, 1) == 0)
+      {
+         _itemAvailable.Release();
+      }
    }
 
    private static bool IsCriticalEvent(LeaseEventKind kind)
@@ -276,6 +285,7 @@ public sealed class AuditLeaseObserver : ILeaseObserver, IAsyncDisposable, IDisp
          }
 
          await _itemAvailable.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+         Interlocked.Exchange(ref _signalPending, 0);
       }
    }
 

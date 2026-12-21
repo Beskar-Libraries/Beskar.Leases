@@ -197,6 +197,7 @@ public sealed class SqlServerAppLockLeaseStore : ILeaseStore
       var lockMode = request.Mode == LeaseMode.Read ? "Shared" : "Exclusive";
       SqlConnection? conn = null;
       var handedOff = false;
+      var lockCommandSent = false;
 
       try
       {
@@ -213,6 +214,7 @@ public sealed class SqlServerAppLockLeaseStore : ILeaseStore
          var lockCode = -1;
          var rawToken = 0L;
          var nowTicks = 0L;
+         lockCommandSent = true;
 
          await using (var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
          {
@@ -224,7 +226,13 @@ public sealed class SqlServerAppLockLeaseStore : ILeaseStore
             }
          }
 
-         if (lockCode < 0 || rawToken <= 0)
+         if (lockCode < 0)
+         {
+            lockCommandSent = false;
+            return new(LeaseError.AlreadyHeld(request.Resource));
+         }
+
+         if (rawToken <= 0)
          {
             return new(LeaseError.AlreadyHeld(request.Resource));
          }
@@ -264,6 +272,10 @@ public sealed class SqlServerAppLockLeaseStore : ILeaseStore
          handedOff = true;
          return new(new LeaseGrant(request.Resource, request.Mode, request.OwnerId, request.LeaseId, token, now, expires, 1, 1));
       }
+      catch (Exception ex) when (ex is not OperationCanceledException && ct.IsCancellationRequested)
+      {
+         throw new OperationCanceledException(ex.Message, ex, ct);
+      }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
          return new(LeaseError.StoreUnavailable($"SQL Server sp_getapplock failed: {ex.Message}"));
@@ -272,7 +284,14 @@ public sealed class SqlServerAppLockLeaseStore : ILeaseStore
       {
          if (!handedOff && conn is not null)
          {
-            await conn.DisposeAsync().ConfigureAwait(false);
+            if (lockCommandSent)
+            {
+               await ReleaseAndDisposeSafeAsync(conn, resourceName).ConfigureAwait(false);
+            }
+            else
+            {
+               await conn.DisposeAsync().ConfigureAwait(false);
+            }
          }
       }
    }
@@ -324,6 +343,10 @@ public sealed class SqlServerAppLockLeaseStore : ILeaseStore
       catch (OperationCanceledException)
       {
          throw;
+      }
+      catch (Exception ex) when (ct.IsCancellationRequested)
+      {
+         throw new OperationCanceledException(ex.Message, ex, ct);
       }
       catch (Exception)
       {
@@ -447,6 +470,10 @@ public sealed class SqlServerAppLockLeaseStore : ILeaseStore
 
          return new(new LeaseGrant(resource, LeaseMode.Exclusive, held.OwnerId, leaseId, newToken, held.AcquiredAtUtc, newExp, 1, 1));
       }
+      catch (Exception ex) when (ex is not OperationCanceledException && ct.IsCancellationRequested)
+      {
+         throw new OperationCanceledException(ex.Message, ex, ct);
+      }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
          return new(LeaseError.StoreUnavailable($"SQL Server sp_getapplock upgrade failed: {ex.Message}"));
@@ -498,9 +525,7 @@ public sealed class SqlServerAppLockLeaseStore : ILeaseStore
       {
          if (pair.Value.Resource == resource && (string.IsNullOrEmpty(leaseId) || string.Equals(pair.Key, leaseId, StringComparison.Ordinal)))
          {
-            var released = await ReleaseAsync(resource, pair.Key, pair.Value.FencingToken, ct).ConfigureAwait(false);
-
-            if (released.IsSuccess)
+            if (await ForceReleaseHeldAsync(pair.Key, pair.Value).ConfigureAwait(false))
             {
                count++;
             }
@@ -533,9 +558,7 @@ public sealed class SqlServerAppLockLeaseStore : ILeaseStore
       {
          if (string.Equals(pair.Value.OwnerId, ownerId, StringComparison.Ordinal))
          {
-            var released = await ReleaseAsync(pair.Value.Resource, pair.Key, pair.Value.FencingToken, ct).ConfigureAwait(false);
-
-            if (released.IsSuccess)
+            if (await ForceReleaseHeldAsync(pair.Key, pair.Value).ConfigureAwait(false))
             {
                affected.Add(pair.Value.Resource);
             }
@@ -645,7 +668,30 @@ public sealed class SqlServerAppLockLeaseStore : ILeaseStore
 
       foreach (var pair in _held)
       {
-         await ReleaseAsync(pair.Value.Resource, pair.Key, pair.Value.FencingToken, CancellationToken.None).ConfigureAwait(false);
+         await ForceReleaseHeldAsync(pair.Key, pair.Value).ConfigureAwait(false);
+      }
+   }
+
+   private async ValueTask<bool> ForceReleaseHeldAsync(string leaseId, SqlServerAppLockHeldConnection held)
+   {
+      await held.Gate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+
+      try
+      {
+         if (held.Released)
+         {
+            return false;
+         }
+
+         held.Released = true;
+         _held.TryRemove(new KeyValuePair<string, SqlServerAppLockHeldConnection>(leaseId, held));
+
+         await ReleaseAndDisposeSafeAsync(held.Connection, held.AppLockResourceName).ConfigureAwait(false);
+         return true;
+      }
+      finally
+      {
+         held.Gate.Release();
       }
    }
 

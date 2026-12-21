@@ -199,6 +199,10 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
             activeHolders,
             effectiveMax));
       }
+      catch (Exception ex) when (ex is not OperationCanceledException && ct.IsCancellationRequested)
+      {
+         throw new OperationCanceledException(ex.Message, ex, ct);
+      }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
          return new(LeaseError.StoreUnavailable($"PostgreSQL lease acquire failed: {ex.Message}"));
@@ -245,6 +249,10 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
 
          return new(new DateTimeOffset((long)scalar, TimeSpan.Zero));
       }
+      catch (Exception ex) when (ex is not OperationCanceledException && ct.IsCancellationRequested)
+      {
+         throw new OperationCanceledException(ex.Message, ex, ct);
+      }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
          return new(LeaseError.StoreUnavailable($"PostgreSQL lease renew failed: {ex.Message}"));
@@ -275,6 +283,10 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
 
          var affected = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
          return affected == 0 ? new(LeaseError.LeaseLost(resource)) : new();
+      }
+      catch (Exception ex) when (ex is not OperationCanceledException && ct.IsCancellationRequested)
+      {
+         throw new OperationCanceledException(ex.Message, ex, ct);
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
@@ -368,6 +380,10 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
                1))
          };
       }
+      catch (Exception ex) when (ex is not OperationCanceledException && ct.IsCancellationRequested)
+      {
+         throw new OperationCanceledException(ex.Message, ex, ct);
+      }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
          return new(LeaseError.StoreUnavailable($"PostgreSQL lease upgrade failed: {ex.Message}"));
@@ -459,6 +475,10 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
                1))
          };
       }
+      catch (Exception ex) when (ex is not OperationCanceledException && ct.IsCancellationRequested)
+      {
+         throw new OperationCanceledException(ex.Message, ex, ct);
+      }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
          return new(LeaseError.StoreUnavailable($"PostgreSQL lease downgrade failed: {ex.Message}"));
@@ -492,6 +512,10 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
 
          var deleted = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
          return new(deleted);
+      }
+      catch (Exception ex) when (ex is not OperationCanceledException && ct.IsCancellationRequested)
+      {
+         throw new OperationCanceledException(ex.Message, ex, ct);
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
@@ -534,6 +558,10 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
 
          return new(new List<LeaseResource>(affected));
       }
+      catch (Exception ex) when (ex is not OperationCanceledException && ct.IsCancellationRequested)
+      {
+         throw new OperationCanceledException(ex.Message, ex, ct);
+      }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
          return new(LeaseError.StoreUnavailable($"PostgreSQL revoke by owner failed: {ex.Message}"));
@@ -567,6 +595,10 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
          }
 
          return new(list);
+      }
+      catch (Exception ex) when (ex is not OperationCanceledException && ct.IsCancellationRequested)
+      {
+         throw new OperationCanceledException(ex.Message, ex, ct);
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
@@ -610,6 +642,10 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
 
          return new(list);
       }
+      catch (Exception ex) when (ex is not OperationCanceledException && ct.IsCancellationRequested)
+      {
+         throw new OperationCanceledException(ex.Message, ex, ct);
+      }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
          return new(LeaseError.StoreUnavailable($"PostgreSQL list active failed: {ex.Message}"));
@@ -651,6 +687,10 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
 
          return new(list);
       }
+      catch (Exception ex) when (ex is not OperationCanceledException && ct.IsCancellationRequested)
+      {
+         throw new OperationCanceledException(ex.Message, ex, ct);
+      }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
          return new(LeaseError.StoreUnavailable($"PostgreSQL list by owner failed: {ex.Message}"));
@@ -674,6 +714,10 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
 
          var deleted = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
          return new(deleted);
+      }
+      catch (Exception ex) when (ex is not OperationCanceledException && ct.IsCancellationRequested)
+      {
+         throw new OperationCanceledException(ex.Message, ex, ct);
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {

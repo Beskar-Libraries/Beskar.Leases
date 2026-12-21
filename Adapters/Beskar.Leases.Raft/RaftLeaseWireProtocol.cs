@@ -66,7 +66,7 @@ internal static class RaftLeaseWireProtocol
       }
    }
 
-   public static byte[] EncodeRelease(LeaseResource resource, string leaseId, FencingToken token)
+   public static byte[] EncodeRelease(LeaseResource resource, string leaseId, FencingToken token, long nowUtcTicks = 0)
    {
       Span<byte> initial = stackalloc byte[256];
       var writer = new ByteWriter(initial);
@@ -74,6 +74,7 @@ internal static class RaftLeaseWireProtocol
       try
       {
          writer.WriteByte(OpRelease);
+         writer.WriteLittleEndian(nowUtcTicks);
          LeaseBinaryCodec.WriteResource(ref writer, resource);
          LeaseBinaryCodec.WriteUtf8String(ref writer, leaseId);
          writer.WriteLittleEndian(token.Value);
@@ -85,7 +86,7 @@ internal static class RaftLeaseWireProtocol
       }
    }
 
-   public static byte[] EncodeForceRevoke(LeaseResource resource, string? leaseId)
+   public static byte[] EncodeForceRevoke(LeaseResource resource, string? leaseId, long nowUtcTicks = 0)
    {
       Span<byte> initial = stackalloc byte[256];
       var writer = new ByteWriter(initial);
@@ -93,6 +94,7 @@ internal static class RaftLeaseWireProtocol
       try
       {
          writer.WriteByte(OpForceRevoke);
+         writer.WriteLittleEndian(nowUtcTicks);
          LeaseBinaryCodec.WriteResource(ref writer, resource);
          LeaseBinaryCodec.WriteUtf8String(ref writer, leaseId);
          return writer.WrittenSpan.ToArray();
@@ -162,7 +164,7 @@ internal static class RaftLeaseWireProtocol
       }
    }
 
-   public static byte[] EncodeRevokeByOwner(string ownerId)
+   public static byte[] EncodeRevokeByOwner(string ownerId, long nowUtcTicks = 0)
    {
       Span<byte> initial = stackalloc byte[128];
       var writer = new ByteWriter(initial);
@@ -170,6 +172,7 @@ internal static class RaftLeaseWireProtocol
       try
       {
          writer.WriteByte(OpRevokeByOwner);
+         writer.WriteLittleEndian(nowUtcTicks);
          LeaseBinaryCodec.WriteUtf8String(ref writer, ownerId);
          return writer.WrittenSpan.ToArray();
       }

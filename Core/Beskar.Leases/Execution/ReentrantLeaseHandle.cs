@@ -8,15 +8,11 @@ namespace Beskar.Leases.Execution;
 internal sealed class ReentrantLeaseHandle : ILeaseHandle
 {
    private readonly ReentrantLeaseEntry _entry;
-   private readonly Action<LeaseResource, ReentrantLeaseEntry> _onReleaseRef;
    private int _disposed;
 
-   public ReentrantLeaseHandle(
-      ReentrantLeaseEntry entry,
-      Action<LeaseResource, ReentrantLeaseEntry> onReleaseRef)
+   public ReentrantLeaseHandle(ReentrantLeaseEntry entry)
    {
       _entry = entry;
-      _onReleaseRef = onReleaseRef;
    }
 
    public LeaseResource Resource => _entry.RootHandle.Resource;
@@ -42,13 +38,22 @@ internal sealed class ReentrantLeaseHandle : ILeaseHandle
    public bool IsExpiringSoon(TimeSpan margin) => Volatile.Read(ref _disposed) != 0 || _entry.RootHandle.IsExpiringSoon(margin);
 
    public ValueTask<VoidResult<LeaseError>> RenewAsync(TimeSpan? extension = null, CancellationToken ct = default)
-      => _entry.RootHandle.RenewAsync(extension, ct);
+      => Volatile.Read(ref _disposed) != 0
+         ? ValueTask.FromResult<VoidResult<LeaseError>>(new(LeaseError.LeaseLost(Resource)))
+         : _entry.RootHandle.RenewAsync(extension, ct);
 
    public ValueTask<Result<FencingToken, LeaseError>> UpgradeToWriteAsync(TimeSpan? ttl = null, CancellationToken ct = default)
-      => _entry.RootHandle.UpgradeToWriteAsync(ttl, ct);
+      => Volatile.Read(ref _disposed) != 0
+         ? ValueTask.FromResult<Result<FencingToken, LeaseError>>(new(LeaseError.LeaseLost(Resource)))
+         : _entry.RootHandle.UpgradeToWriteAsync(ttl, ct);
 
    public ValueTask<Result<FencingToken, LeaseError>> DowngradeToReadAsync(TimeSpan? ttl = null, CancellationToken ct = default)
    {
+      if (Volatile.Read(ref _disposed) != 0)
+      {
+         return ValueTask.FromResult<Result<FencingToken, LeaseError>>(new(LeaseError.LeaseLost(Resource)));
+      }
+
       if (Volatile.Read(ref _entry.ReferenceCount) > 1)
       {
          return ValueTask.FromResult<Result<FencingToken, LeaseError>>(
@@ -69,7 +74,7 @@ internal sealed class ReentrantLeaseHandle : ILeaseHandle
 
       if (remaining == 0)
       {
-         _onReleaseRef(_entry.RootHandle.Resource, _entry);
+         _entry.Detach();
 
          try
          {
@@ -95,7 +100,7 @@ internal sealed class ReentrantLeaseHandle : ILeaseHandle
 
       if (remaining == 0)
       {
-         _onReleaseRef(_entry.RootHandle.Resource, _entry);
+         _entry.Detach();
          await _entry.RootHandle.DisposeAsync().ConfigureAwait(false);
       }
    }

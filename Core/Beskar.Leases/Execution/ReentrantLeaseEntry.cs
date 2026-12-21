@@ -1,13 +1,15 @@
-using System.Collections.Concurrent;
 using Beskar.Leases.Contracts.Interfaces;
-using Beskar.Leases.Contracts.Primitives;
 
 namespace Beskar.Leases.Execution;
 
 internal sealed class ReentrantLeaseEntry
 {
    public required ILeaseHandle RootHandle { get; init; }
-   public required ConcurrentDictionary<LeaseResource, ReentrantLeaseEntry> FlowMap { get; init; }
+   public required ReentrantFlowScope Scope { get; init; }
+   public required int SlotIndex { get; init; }
 
    public int ReferenceCount;
+
+   public void Detach()
+      => Volatile.Write(ref Scope.OwnedEntries[SlotIndex], null);
 }

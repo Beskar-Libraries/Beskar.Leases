@@ -15,7 +15,10 @@ public sealed class LeaderElectionRunner : ILeaderElection
    private readonly LeaderElectionOptions _options;
    private readonly TimeProvider _timeProvider;
    private readonly CancellationTokenSource _disposeCts = new();
+   private readonly Lock _sessionGate = new();
+   private readonly AsyncLocal<bool> _inLeadingCallback = new();
    private ILeaseHandle? _currentLease;
+   private TaskCompletionSource? _activeSessionDone;
    private int _disposed;
 
    /// <summary>Initializes a new <see cref="LeaderElectionRunner"/>.</summary>
@@ -114,14 +117,23 @@ public sealed class LeaderElectionRunner : ILeaderElection
          }
 
          var lease = acquire.Success;
+         TaskCompletionSource? sessionDone = null;
 
-         if (runToken.IsCancellationRequested || Volatile.Read(ref _disposed) != 0)
+         lock (_sessionGate)
+         {
+            if (!runToken.IsCancellationRequested && Volatile.Read(ref _disposed) == 0)
+            {
+               sessionDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+               Volatile.Write(ref _currentLease, lease);
+               _activeSessionDone = sessionDone;
+            }
+         }
+
+         if (sessionDone is null)
          {
             await lease.DisposeAsync().ConfigureAwait(false);
             return;
          }
-
-         Volatile.Write(ref _currentLease, lease);
 
          if (_manager is LeaseManager concreteManager)
          {
@@ -129,6 +141,7 @@ public sealed class LeaderElectionRunner : ILeaderElection
          }
 
          using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(runToken, lease.LostToken);
+         _inLeadingCallback.Value = true;
 
          try
          {
@@ -140,12 +153,33 @@ public sealed class LeaderElectionRunner : ILeaderElection
          }
          finally
          {
-            Volatile.Write(ref _currentLease, null);
-            await lease.DisposeAsync().ConfigureAwait(false);
+            _inLeadingCallback.Value = false;
 
-            if (_manager is LeaseManager managerAfter)
+            try
             {
-               managerAfter.EmitEvent(LeaseEventKind.LeaderSteppedDown, Resource, LeaseMode.Exclusive, lease.FencingToken, TimeSpan.Zero, null);
+               await lease.DisposeAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+               lock (_sessionGate)
+               {
+                  if (ReferenceEquals(_currentLease, lease))
+                  {
+                     Volatile.Write(ref _currentLease, null);
+                  }
+
+                  if (ReferenceEquals(_activeSessionDone, sessionDone))
+                  {
+                     _activeSessionDone = null;
+                  }
+               }
+
+               sessionDone.TrySetResult();
+
+               if (_manager is LeaseManager managerAfter)
+               {
+                  managerAfter.EmitEvent(LeaseEventKind.LeaderSteppedDown, Resource, LeaseMode.Exclusive, lease.FencingToken, TimeSpan.Zero, null);
+               }
             }
          }
       }
@@ -154,9 +188,12 @@ public sealed class LeaderElectionRunner : ILeaderElection
    /// <inheritdoc />
    public async ValueTask DisposeAsync()
    {
-      if (Interlocked.Exchange(ref _disposed, 1) != 0)
+      TaskCompletionSource? activeSession;
+
+      lock (_sessionGate)
       {
-         return;
+         Interlocked.Exchange(ref _disposed, 1);
+         activeSession = _activeSessionDone;
       }
 
       try
@@ -168,11 +205,9 @@ public sealed class LeaderElectionRunner : ILeaderElection
          // ignored
       }
 
-      var active = Interlocked.Exchange(ref _currentLease, null);
-
-      if (active is not null)
+      if (activeSession is not null && !_inLeadingCallback.Value)
       {
-         await active.DisposeAsync().ConfigureAwait(false);
+         await activeSession.Task.ConfigureAwait(false);
       }
    }
 }

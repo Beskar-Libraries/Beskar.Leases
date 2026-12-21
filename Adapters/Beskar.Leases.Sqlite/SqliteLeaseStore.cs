@@ -22,6 +22,7 @@ public sealed class SqliteLeaseStore : ILeaseStore
 
    private SqliteConnection? _connection;
    private bool _initialized;
+   private bool _schemaEnsured;
    private int _disposed;
 
    /// <summary>Initializes a new <see cref="SqliteLeaseStore"/>.</summary>
@@ -933,6 +934,15 @@ public sealed class SqliteLeaseStore : ILeaseStore
    {
       if (_initialized && _connection is { State: ConnectionState.Open })
       {
+         if (forceCreateSchema && !_schemaEnsured)
+         {
+            await using var schemaCmd = _connection.CreateCommand();
+            schemaCmd.CommandText = Sql.CreateSchemaSql;
+
+            await schemaCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            _schemaEnsured = true;
+         }
+
          return _connection;
       }
 
@@ -941,6 +951,7 @@ public sealed class SqliteLeaseStore : ILeaseStore
          await _connection.DisposeAsync().ConfigureAwait(false);
          _connection = null;
          _initialized = false;
+         _schemaEnsured = false;
       }
 
       var connection = new SqliteConnection(_options.ConnectionString);
@@ -960,6 +971,7 @@ public sealed class SqliteLeaseStore : ILeaseStore
             await using var schemaCmd = connection.CreateCommand();
             schemaCmd.CommandText = Sql.CreateSchemaSql;
             await schemaCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            _schemaEnsured = true;
          }
 
          _connection = connection;
@@ -990,6 +1002,7 @@ public sealed class SqliteLeaseStore : ILeaseStore
          _connection.Dispose();
          _connection = null;
          _initialized = false;
+         _schemaEnsured = false;
       }
    }
 

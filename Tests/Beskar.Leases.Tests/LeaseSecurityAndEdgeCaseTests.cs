@@ -29,7 +29,7 @@ public sealed class LeaseSecurityAndEdgeCaseTests
       await using var outer = (await mgr.TryAcquireAsync(res, outerMode, 1, outerOpts)).Success!;
       var innerResult = await mgr.TryAcquireAsync(res, innerMode, 1, innerOpts);
 
-      var expectedReenter = allowReentry && (outerMode == LeaseMode.Exclusive || (outerMode == LeaseMode.Read && innerMode == LeaseMode.Read));
+      var expectedReenter = allowReentry && ((outerMode == LeaseMode.Exclusive && innerMode is LeaseMode.Exclusive or LeaseMode.Read) || (outerMode == LeaseMode.Read && innerMode == LeaseMode.Read));
       var expectedDirectCoexist = outerMode == LeaseMode.Read && innerMode == LeaseMode.Read;
       var expectedSuccess = expectedReenter || expectedDirectCoexist;
 
@@ -103,7 +103,7 @@ public sealed class LeaseSecurityAndEdgeCaseTests
 
    [Test]
    [Arguments((byte)0)]
-   [Arguments((byte)2)]
+   [Arguments((byte)3)]
    [Arguments((byte)99)]
    [Arguments((byte)255)]
    public async Task RestoreBinarySnapshotRejectsUnsupportedFormatVersionsWithoutMutatingStore(byte badVersion)

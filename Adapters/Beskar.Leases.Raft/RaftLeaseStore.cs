@@ -83,6 +83,16 @@ public sealed class RaftLeaseStore : IWaitableLeaseStore
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
+         if (ct.IsCancellationRequested)
+         {
+            throw new OperationCanceledException(ct);
+         }
+
+         if (!IsLeader)
+         {
+            return new(LeaseError.NotLeader(LeaderId));
+         }
+
          return new(LeaseError.StoreUnavailable($"Raft lease acquire proposal failed: {ex.Message}"));
       }
    }
@@ -130,6 +140,16 @@ public sealed class RaftLeaseStore : IWaitableLeaseStore
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
+         if (ct.IsCancellationRequested)
+         {
+            throw new OperationCanceledException(ct);
+         }
+
+         if (!IsLeader)
+         {
+            return new(LeaseError.NotLeader(LeaderId));
+         }
+
          return new(LeaseError.StoreUnavailable($"Raft lease renew proposal failed: {ex.Message}"));
       }
    }
@@ -151,7 +171,7 @@ public sealed class RaftLeaseStore : IWaitableLeaseStore
          return new(LeaseError.NotLeader(LeaderId));
       }
 
-      var cmd = RaftLeaseWireProtocol.EncodeRelease(resource, leaseId, fencingToken);
+      var cmd = RaftLeaseWireProtocol.EncodeRelease(resource, leaseId, fencingToken, _timeProvider.GetUtcNow().UtcTicks);
 
       try
       {
@@ -160,6 +180,16 @@ public sealed class RaftLeaseStore : IWaitableLeaseStore
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
+         if (ct.IsCancellationRequested)
+         {
+            throw new OperationCanceledException(ct);
+         }
+
+         if (!IsLeader)
+         {
+            return new(LeaseError.NotLeader(LeaderId));
+         }
+
          return new(LeaseError.StoreUnavailable($"Raft lease release proposal failed: {ex.Message}"));
       }
    }
@@ -198,6 +228,16 @@ public sealed class RaftLeaseStore : IWaitableLeaseStore
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
+         if (ct.IsCancellationRequested)
+         {
+            throw new OperationCanceledException(ct);
+         }
+
+         if (!IsLeader)
+         {
+            return new(LeaseError.NotLeader(LeaderId));
+         }
+
          return new(LeaseError.StoreUnavailable($"Raft lease upgrade proposal failed: {ex.Message}"));
       }
    }
@@ -236,6 +276,16 @@ public sealed class RaftLeaseStore : IWaitableLeaseStore
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
+         if (ct.IsCancellationRequested)
+         {
+            throw new OperationCanceledException(ct);
+         }
+
+         if (!IsLeader)
+         {
+            return new(LeaseError.NotLeader(LeaderId));
+         }
+
          return new(LeaseError.StoreUnavailable($"Raft lease downgrade proposal failed: {ex.Message}"));
       }
    }
@@ -256,7 +306,7 @@ public sealed class RaftLeaseStore : IWaitableLeaseStore
          return new(LeaseError.NotLeader(LeaderId));
       }
 
-      var cmd = RaftLeaseWireProtocol.EncodeForceRevoke(resource, leaseId);
+      var cmd = RaftLeaseWireProtocol.EncodeForceRevoke(resource, leaseId, _timeProvider.GetUtcNow().UtcTicks);
 
       try
       {
@@ -274,6 +324,16 @@ public sealed class RaftLeaseStore : IWaitableLeaseStore
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
+         if (ct.IsCancellationRequested)
+         {
+            throw new OperationCanceledException(ct);
+         }
+
+         if (!IsLeader)
+         {
+            return new(LeaseError.NotLeader(LeaderId));
+         }
+
          return new(LeaseError.StoreUnavailable($"Raft force revoke proposal failed: {ex.Message}"));
       }
    }
@@ -300,7 +360,7 @@ public sealed class RaftLeaseStore : IWaitableLeaseStore
          return new(LeaseError.NotLeader(LeaderId));
       }
 
-      var cmd = RaftLeaseWireProtocol.EncodeRevokeByOwner(ownerId);
+      var cmd = RaftLeaseWireProtocol.EncodeRevokeByOwner(ownerId, _timeProvider.GetUtcNow().UtcTicks);
 
       try
       {
@@ -309,6 +369,16 @@ public sealed class RaftLeaseStore : IWaitableLeaseStore
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
+         if (ct.IsCancellationRequested)
+         {
+            throw new OperationCanceledException(ct);
+         }
+
+         if (!IsLeader)
+         {
+            return new(LeaseError.NotLeader(LeaderId));
+         }
+
          return new(LeaseError.StoreUnavailable($"Raft revoke-by-owner proposal failed: {ex.Message}"));
       }
    }
@@ -372,6 +442,16 @@ public sealed class RaftLeaseStore : IWaitableLeaseStore
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
+         if (ct.IsCancellationRequested)
+         {
+            throw new OperationCanceledException(ct);
+         }
+
+         if (!IsLeader)
+         {
+            return new(LeaseError.NotLeader(LeaderId));
+         }
+
          return new(LeaseError.StoreUnavailable($"Raft purge proposal failed: {ex.Message}"));
       }
    }

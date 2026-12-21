@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Security.Cryptography;
 using Beskar.Leases.Contracts.Enums;
 using Beskar.Leases.Contracts.Interfaces;
 using Beskar.Leases.Contracts.Models;
@@ -61,6 +62,8 @@ public sealed class DistributedBarrier : IDistributedBarrier
       TimeSpan timeout,
       CancellationToken ct = default)
    {
+      ct.ThrowIfCancellationRequested();
+
       if (timeout <= TimeSpan.Zero)
       {
          return new(LeaseError.InvalidOptions("Barrier wait timeout must be strictly positive."));
@@ -73,56 +76,56 @@ public sealed class DistributedBarrier : IDistributedBarrier
       var leaseTtl = AddTimeSpanSaturating(timeout, TimeSpan.FromSeconds(10));
       var deadlineTicks = AddTicksSaturating(_timeProvider.GetUtcNow().UtcTicks, timeout.Ticks);
 
-      var acquire = await _manager.AcquireAsync(
-         arrivalResource,
-         LeaseMode.Semaphore,
-         ParticipantCount,
-         new LeaseAcquireOptions(Ttl: leaseTtl, AcquireTimeout: timeout, AutoRenew: false),
-         ct).ConfigureAwait(false);
+      var acquire = await AcquireArrivalSlotAsync(arrivalResource, leaseTtl, deadlineTicks, ct).ConfigureAwait(false);
 
       if (acquire.Failed)
       {
          return new(acquire.Error);
       }
 
-      var arrivalHandle = acquire.Success;
+      var arrivalGrant = acquire.Success;
 
       try
       {
          while (true)
          {
-            var inspected = await _manager.InspectAsync(arrivalResource, ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+
+            var inspected = await _manager.Store.InspectAsync(arrivalResource, ct).ConfigureAwait(false);
 
             if (inspected.Failed)
             {
-               await arrivalHandle.DisposeAsync().ConfigureAwait(false);
+               await ReleaseArrivalSlotQuietlyAsync(arrivalGrant).ConfigureAwait(false);
                return new(inspected.Error);
             }
 
             if (inspected.Success.Count >= ParticipantCount)
             {
-               _ = await _manager.TryAcquireAsync(
+               var trippedLeaseId = RandomNumberGenerator.GetHexString(32, lowercase: true);
+               var trippedReq = new LeaseAcquireRequest(
                   trippedResource,
                   LeaseMode.Read,
-                  1,
-                  new LeaseAcquireOptions(Ttl: leaseTtl, AutoRenew: false),
-                  CancellationToken.None).ConfigureAwait(false);
+                  _manager.OwnerId,
+                  trippedLeaseId,
+                  leaseTtl,
+                  MaxConcurrency: 1);
 
-               return new(arrivalHandle.FencingToken);
+               _ = await _manager.Store.TryAcquireAsync(trippedReq, CancellationToken.None).ConfigureAwait(false);
+               return new(arrivalGrant.FencingToken);
             }
 
-            var tripped = await _manager.InspectAsync(trippedResource, ct).ConfigureAwait(false);
+            var tripped = await _manager.Store.InspectAsync(trippedResource, ct).ConfigureAwait(false);
 
             if (tripped.IsSuccess && tripped.Success!.Count > 0)
             {
-               return new(arrivalHandle.FencingToken);
+               return new(arrivalGrant.FencingToken);
             }
 
             var remainingTicks = deadlineTicks - _timeProvider.GetUtcNow().UtcTicks;
 
             if (remainingTicks <= 0)
             {
-               await arrivalHandle.DisposeAsync().ConfigureAwait(false);
+               await ReleaseArrivalSlotQuietlyAsync(arrivalGrant).ConfigureAwait(false);
                return new(LeaseError.Timeout(arrivalResource));
             }
 
@@ -136,8 +139,66 @@ public sealed class DistributedBarrier : IDistributedBarrier
       }
       catch
       {
-         await arrivalHandle.DisposeAsync().ConfigureAwait(false);
+         await ReleaseArrivalSlotQuietlyAsync(arrivalGrant).ConfigureAwait(false);
          throw;
+      }
+   }
+
+   private async ValueTask<Result<LeaseGrant, LeaseError>> AcquireArrivalSlotAsync(
+      LeaseResource arrivalResource,
+      TimeSpan leaseTtl,
+      long deadlineTicks,
+      CancellationToken ct)
+   {
+      while (true)
+      {
+         ct.ThrowIfCancellationRequested();
+
+         var leaseId = RandomNumberGenerator.GetHexString(32, lowercase: true);
+         var req = new LeaseAcquireRequest(
+            arrivalResource,
+            LeaseMode.Semaphore,
+            _manager.OwnerId,
+            leaseId,
+            leaseTtl,
+            ParticipantCount);
+
+         var attempt = await _manager.Store.TryAcquireAsync(req, ct).ConfigureAwait(false);
+
+         if (attempt.IsSuccess || attempt.Error.Code != LeaseErrorCode.AlreadyHeld)
+         {
+            return attempt;
+         }
+
+         var remainingTicks = deadlineTicks - _timeProvider.GetUtcNow().UtcTicks;
+
+         if (remainingTicks <= 0)
+         {
+            return new(LeaseError.Timeout(arrivalResource));
+         }
+
+         var sleepTicks = Math.Min(remainingTicks, _pollInterval.Ticks);
+
+         if (sleepTicks > 0)
+         {
+            await Task.Delay(TimeSpan.FromTicks(sleepTicks), _timeProvider, ct).ConfigureAwait(false);
+         }
+      }
+   }
+
+   private async ValueTask ReleaseArrivalSlotQuietlyAsync(LeaseGrant arrivalGrant)
+   {
+      try
+      {
+         await _manager.Store.ReleaseAsync(
+            arrivalGrant.Resource,
+            arrivalGrant.LeaseId,
+            arrivalGrant.FencingToken,
+            CancellationToken.None).ConfigureAwait(false);
+      }
+      catch
+      {
+         // ignored
       }
    }
 

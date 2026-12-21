@@ -19,7 +19,8 @@ namespace Beskar.Leases.Storage;
 public sealed class InMemoryLeaseStore : IWaitableLeaseStore
 {
    private const uint SnapshotMagic = 0x534C5342u;
-   private const byte SnapshotVersion = 1;
+   private const byte SnapshotVersionV1 = 1;
+   private const byte SnapshotVersion = 2;
 
    private const int MinEncodedResourceEntryBytes = 21;
    private const int MinEncodedHolderEntryBytes = 41;
@@ -1094,6 +1095,7 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
       }
 
       var entries = new List<(LeaseResource Resource, ulong LastToken, List<InMemoryLeaseHolder> ActiveHolders)>();
+      var maxEvictedFloor = 0UL;
       var lockedCount = 0;
 
       try
@@ -1107,6 +1109,11 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
          for (var i = 0; i < _shards.Length; i++)
          {
             var shard = _shards[i];
+
+            if (shard.EvictedFencingFloor > maxEvictedFloor)
+            {
+               maxEvictedFloor = shard.EvictedFencingFloor;
+            }
 
             foreach (var pair in shard.Resources)
             {
@@ -1141,6 +1148,7 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
       {
          writer.WriteLittleEndian(SnapshotMagic);
          writer.WriteByte(SnapshotVersion);
+         writer.WriteLittleEndian(maxEvictedFloor);
          writer.WriteLittleEndian(entries.Count);
 
          for (var i = 0; i < entries.Count; i++)
@@ -1201,8 +1209,18 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
       }
 
       var version = reader.ReadByte();
+      var restoredEvictedFloor = 0UL;
 
-      if (version != SnapshotVersion)
+      if (version == SnapshotVersion)
+      {
+         if (reader.BytesRemaining < 12)
+         {
+            return new(LeaseError.CorruptedData("Binary lease snapshot header is truncated."));
+         }
+
+         restoredEvictedFloor = reader.ReadLittleEndian<ulong>();
+      }
+      else if (version != SnapshotVersionV1)
       {
          return new(LeaseError.CorruptedData("Binary lease snapshot uses an unsupported version."));
       }
@@ -1386,7 +1404,7 @@ public sealed class InMemoryLeaseStore : IWaitableLeaseStore
             }
 
             shard.Resources.Clear();
-            shard.EvictedFencingFloor = 0UL;
+            shard.EvictedFencingFloor = restoredEvictedFloor;
          }
 
          for (var i = 0; i < parsedEntries.Count; i++)
