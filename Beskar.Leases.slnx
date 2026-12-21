@@ -29,6 +29,13 @@
       <Project Path="Adapters/Beskar.Leases.Mqtt/Beskar.Leases.Mqtt.csproj" />
       <Project Path="Adapters/Beskar.Leases.Audit/Beskar.Leases.Audit.csproj" />
    </Folder>
+   <Folder Name="/Examples/">
+      <Project Path="Examples/Beskar.Leases.Example.Core/Beskar.Leases.Example.Core.csproj" />
+      <Project Path="Examples/Beskar.Leases.Example.Database/Beskar.Leases.Example.Database.csproj" />
+      <Project Path="Examples/Beskar.Leases.Example.Raft/Beskar.Leases.Example.Raft.csproj" />
+      <Project Path="Examples/Beskar.Leases.Example.Mqtt/Beskar.Leases.Example.Mqtt.csproj" />
+      <Project Path="Examples/Beskar.Leases.Example.Audit/Beskar.Leases.Example.Audit.csproj" />
+   </Folder>
    <Folder Name="/Documentation/">
       <File Path="Documentation/README.md" />
    </Folder>

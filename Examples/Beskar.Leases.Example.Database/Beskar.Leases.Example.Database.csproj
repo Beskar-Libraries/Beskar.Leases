@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+   <PropertyGroup>
+      <OutputType>Exe</OutputType>
+   </PropertyGroup>
+
+   <ItemGroup>
+      <ProjectReference Include="..\..\Core\Beskar.Leases.Contracts\Beskar.Leases.Contracts.csproj" />
+      <ProjectReference Include="..\..\Core\Beskar.Leases\Beskar.Leases.csproj" />
+      <ProjectReference Include="..\..\Adapters\Beskar.Leases.Sqlite\Beskar.Leases.Sqlite.csproj" />
+      <ProjectReference Include="..\..\Adapters\Beskar.Leases.PostgreSql\Beskar.Leases.PostgreSql.csproj" />
+      <ProjectReference Include="..\..\Adapters\Beskar.Leases.SqlServer\Beskar.Leases.SqlServer.csproj" />
+   </ItemGroup>
+
+</Project>
