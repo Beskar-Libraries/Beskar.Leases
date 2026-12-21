@@ -119,16 +119,34 @@ var result = await PlatformLeases.Order(orderId).RunAsync(manager, async (lease,
    return true;
 });
 
-// Writer-fair Reader-Writer lock with atomic upgrade and downgrade
-await using (var rw = (await PlatformLeases.OrdersTable.AcquireReadAsync(manager)).Success!)
+if (result.Failed)
 {
-   var upgradedFence = (await rw.UpgradeToWriteAsync()).Success;
-   await MigrateOrdersSchemaAsync(upgradedFence.Value);
-   await rw.DowngradeToReadAsync();
+   logger.LogWarning("Could not acquire order lease: {Error}", result.Error);
+}
+
+// Writer-fair Reader-Writer lock with atomic upgrade and downgrade
+var readLease = await PlatformLeases.OrdersTable.AcquireReadAsync(manager);
+
+if (readLease.IsSuccess)
+{
+   await using var rw = readLease.Success;
+   var upgraded = await rw.UpgradeToWriteAsync();
+
+   if (upgraded.IsSuccess)
+   {
+      await MigrateOrdersSchemaAsync(upgraded.Success.Value);
+      await rw.DowngradeToReadAsync();
+   }
 }
 
 // Counting semaphore permit (at most 3 concurrent Stripe workers cluster-wide)
-await using var permit = (await PlatformLeases.StripeWorkers.AcquirePermitAsync(manager)).Success!;
+var permitLease = await PlatformLeases.StripeWorkers.AcquirePermitAsync(manager);
+
+if (permitLease.IsSuccess)
+{
+   await using var permit = permitLease.Success;
+   await CallStripeApiAsync(permit.LostToken);
+}
 
 // Leader election with automatic failover
 await using var election = PlatformLeases.CreateCronSchedulerElection(manager);
