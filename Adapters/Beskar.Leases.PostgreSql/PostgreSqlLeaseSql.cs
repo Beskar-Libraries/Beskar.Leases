@@ -1,0 +1,334 @@
+namespace Beskar.Leases.PostgreSql;
+
+/// <summary>
+/// Generates strictly validated, injection-free PostgreSQL DDL and single-roundtrip atomic CTE SQL statements
+/// for <see cref="PostgreSqlLeaseStore"/>.
+/// </summary>
+public sealed class PostgreSqlLeaseSql
+{
+   /// <summary>Initializes a new <see cref="PostgreSqlLeaseSql"/>.</summary>
+   public PostgreSqlLeaseSql(string schemaName = "public", string tablePrefix = "beskar_leases", bool useUnloggedTables = false)
+   {
+      ValidateIdentifier(schemaName, nameof(schemaName));
+      ValidateIdentifier(tablePrefix, nameof(tablePrefix));
+
+      SchemaName = schemaName;
+      TablePrefix = tablePrefix;
+      UseUnloggedTables = useUnloggedTables;
+      FencesTable = $"\"{schemaName}\".\"{tablePrefix}_fences\"";
+      HoldersTable = $"\"{schemaName}\".\"{tablePrefix}_holders\"";
+
+      var unlogged = useUnloggedTables ? "UNLOGGED " : string.Empty;
+      var expIndex = $"\"ix_{tablePrefix}_holders_expires\"";
+      var ownerIndex = $"\"ix_{tablePrefix}_holders_owner\"";
+
+      CreateSchemaSql = $"""
+         CREATE {unlogged}TABLE IF NOT EXISTS {FencesTable} (
+            resource_kind SMALLINT NOT NULL,
+            resource_scope TEXT NOT NULL,
+            resource_key TEXT NOT NULL,
+            last_fencing_token BIGINT NOT NULL,
+            PRIMARY KEY (resource_kind, resource_scope, resource_key)
+         );
+
+         CREATE {unlogged}TABLE IF NOT EXISTS {HoldersTable} (
+            resource_kind SMALLINT NOT NULL,
+            resource_scope TEXT NOT NULL,
+            resource_key TEXT NOT NULL,
+            lease_id TEXT NOT NULL,
+            owner_id TEXT NOT NULL,
+            mode SMALLINT NOT NULL,
+            fencing_token BIGINT NOT NULL,
+            acquired_at_ticks BIGINT NOT NULL,
+            expires_at_ticks BIGINT NOT NULL,
+            max_concurrency INT NOT NULL,
+            metadata TEXT NULL,
+            PRIMARY KEY (resource_kind, resource_scope, resource_key, lease_id)
+         );
+
+         CREATE INDEX IF NOT EXISTS {expIndex} ON {HoldersTable} (expires_at_ticks);
+         CREATE INDEX IF NOT EXISTS {ownerIndex} ON {HoldersTable} (owner_id);
+         """;
+
+      AdvisoryXactLockSql = "SELECT pg_advisory_xact_lock(@lockKey);";
+
+      TryAcquireAtomicSql = $"""
+         WITH pruned AS (
+            DELETE FROM {HoldersTable}
+            WHERE resource_kind = @kind AND resource_scope = @scope AND resource_key = @key AND expires_at_ticks <= @now
+         ),
+         live AS (
+            SELECT mode, max_concurrency
+            FROM {HoldersTable}
+            WHERE resource_kind = @kind AND resource_scope = @scope AND resource_key = @key
+              AND expires_at_ticks > @now
+         ),
+         summary AS (
+            SELECT COUNT(*)::INT AS active_count,
+                   COALESCE(MIN(mode), 0)::SMALLINT AS active_mode,
+                   COALESCE(MIN(max_concurrency), @maxConc)::INT AS active_max
+            FROM live
+         ),
+         decision AS (
+            SELECT active_count,
+                   (active_count = 0
+                    OR (@mode = 2 AND active_mode = 2)
+                    OR (@mode = 3 AND active_mode = 3 AND active_count < LEAST(active_max, @maxConc))) AS granted
+            FROM summary
+         ),
+         fence AS (
+            INSERT INTO {FencesTable} (resource_kind, resource_scope, resource_key, last_fencing_token)
+            SELECT @kind, @scope, @key, 1 FROM decision WHERE granted
+            ON CONFLICT (resource_kind, resource_scope, resource_key) DO UPDATE
+            SET last_fencing_token = {FencesTable}.last_fencing_token + 1
+            RETURNING last_fencing_token
+         ),
+         ins AS (
+            INSERT INTO {HoldersTable}
+               (resource_kind, resource_scope, resource_key, lease_id, owner_id, mode, fencing_token, acquired_at_ticks, expires_at_ticks, max_concurrency, metadata)
+            SELECT @kind, @scope, @key, @leaseId, @ownerId, @mode, f.last_fencing_token, @acquired, @expires, @maxConc, @meta
+            FROM fence f
+            RETURNING fencing_token
+         )
+         SELECT d.granted,
+                COALESCE((SELECT fencing_token FROM ins), 0::BIGINT) AS fencing_token,
+                CASE WHEN d.granted THEN d.active_count + 1 ELSE d.active_count END AS active_holders
+         FROM decision d;
+         """;
+
+      UpgradeAtomicSql = $"""
+         WITH pruned AS (
+            DELETE FROM {HoldersTable}
+            WHERE resource_kind = @kind AND resource_scope = @scope AND resource_key = @key AND expires_at_ticks <= @now
+         ),
+         live AS (
+            SELECT lease_id, owner_id, mode, fencing_token, acquired_at_ticks
+            FROM {HoldersTable}
+            WHERE resource_kind = @kind AND resource_scope = @scope AND resource_key = @key
+              AND expires_at_ticks > @now
+         ),
+         target AS (
+            SELECT owner_id, mode, acquired_at_ticks
+            FROM live
+            WHERE lease_id = @leaseId AND fencing_token = @token
+         ),
+         eval AS (
+            SELECT
+               CASE
+                  WHEN NOT EXISTS (SELECT 1 FROM target) THEN 0
+                  WHEN (SELECT mode FROM target) <> 2 THEN 1
+                  WHEN (SELECT COUNT(*) FROM live) > 1 THEN 2
+                  ELSE 3
+               END AS status,
+               COALESCE((SELECT owner_id FROM target), '') AS owner_id,
+               COALESCE((SELECT acquired_at_ticks FROM target), 0::BIGINT) AS acquired_at_ticks
+         ),
+         fence AS (
+            UPDATE {FencesTable}
+            SET last_fencing_token = last_fencing_token + 1
+            WHERE resource_kind = @kind AND resource_scope = @scope AND resource_key = @key
+              AND EXISTS (SELECT 1 FROM eval WHERE status = 3)
+            RETURNING last_fencing_token
+         ),
+         upd AS (
+            UPDATE {HoldersTable}
+            SET mode = 1,
+                fencing_token = (SELECT last_fencing_token FROM fence),
+                expires_at_ticks = @newExpires,
+                max_concurrency = 1
+            WHERE resource_kind = @kind AND resource_scope = @scope AND resource_key = @key
+              AND lease_id = @leaseId AND fencing_token = @token
+              AND EXISTS (SELECT 1 FROM fence)
+            RETURNING fencing_token
+         )
+         SELECT e.status,
+                e.owner_id,
+                e.acquired_at_ticks,
+                COALESCE((SELECT fencing_token FROM upd), 0::BIGINT) AS new_token
+         FROM eval e;
+         """;
+
+      DowngradeAtomicSql = $"""
+         WITH pruned AS (
+            DELETE FROM {HoldersTable}
+            WHERE resource_kind = @kind AND resource_scope = @scope AND resource_key = @key AND expires_at_ticks <= @now
+         ),
+         target AS (
+            SELECT owner_id, mode, acquired_at_ticks
+            FROM {HoldersTable}
+            WHERE resource_kind = @kind AND resource_scope = @scope AND resource_key = @key
+              AND lease_id = @leaseId AND fencing_token = @token
+              AND expires_at_ticks > @now
+         ),
+         eval AS (
+            SELECT
+               CASE
+                  WHEN NOT EXISTS (SELECT 1 FROM target) THEN 0
+                  WHEN (SELECT mode FROM target) <> 1 THEN 1
+                  ELSE 3
+               END AS status,
+               COALESCE((SELECT owner_id FROM target), '') AS owner_id,
+               COALESCE((SELECT acquired_at_ticks FROM target), 0::BIGINT) AS acquired_at_ticks
+         ),
+         fence AS (
+            UPDATE {FencesTable}
+            SET last_fencing_token = last_fencing_token + 1
+            WHERE resource_kind = @kind AND resource_scope = @scope AND resource_key = @key
+              AND EXISTS (SELECT 1 FROM eval WHERE status = 3)
+            RETURNING last_fencing_token
+         ),
+         upd AS (
+            UPDATE {HoldersTable}
+            SET mode = 2,
+                fencing_token = (SELECT last_fencing_token FROM fence),
+                expires_at_ticks = @newExpires,
+                max_concurrency = 1
+            WHERE resource_kind = @kind AND resource_scope = @scope AND resource_key = @key
+              AND lease_id = @leaseId AND fencing_token = @token
+              AND EXISTS (SELECT 1 FROM fence)
+            RETURNING fencing_token
+         )
+         SELECT e.status,
+                e.owner_id,
+                e.acquired_at_ticks,
+                COALESCE((SELECT fencing_token FROM upd), 0::BIGINT) AS new_token
+         FROM eval e;
+         """;
+
+      RenewSql = $"""
+         UPDATE {HoldersTable}
+         SET expires_at_ticks = @newExpires
+         WHERE resource_kind = @kind
+            AND resource_scope = @scope
+            AND resource_key = @key
+            AND lease_id = @leaseId
+            AND fencing_token = @token
+            AND expires_at_ticks > @now;
+         """;
+
+      ReleaseSql = $"""
+         DELETE FROM {HoldersTable}
+         WHERE resource_kind = @kind
+            AND resource_scope = @scope
+            AND resource_key = @key
+            AND lease_id = @leaseId
+            AND fencing_token = @token;
+         """;
+
+      ForceRevokeAllSql = $"""
+         DELETE FROM {HoldersTable}
+         WHERE resource_kind = @kind AND resource_scope = @scope AND resource_key = @key;
+         """;
+
+      ForceRevokeSingleSql = $"""
+         DELETE FROM {HoldersTable}
+         WHERE resource_kind = @kind AND resource_scope = @scope AND resource_key = @key AND lease_id = @leaseId;
+         """;
+
+      RevokeByOwnerSql = $"""
+         DELETE FROM {HoldersTable}
+         WHERE owner_id = @ownerId
+         RETURNING resource_kind, resource_scope, resource_key;
+         """;
+
+      InspectSql = $"""
+         SELECT resource_kind, resource_scope, resource_key, lease_id, owner_id, mode, fencing_token, acquired_at_ticks, expires_at_ticks, max_concurrency, metadata
+         FROM {HoldersTable}
+         WHERE resource_kind = @kind AND resource_scope = @scope AND resource_key = @key AND expires_at_ticks > @now;
+         """;
+
+      ListActiveSql = $"""
+         SELECT resource_kind, resource_scope, resource_key, lease_id, owner_id, mode, fencing_token, acquired_at_ticks, expires_at_ticks, max_concurrency, metadata
+         FROM {HoldersTable}
+         WHERE expires_at_ticks > @now
+            AND (@kind IS NULL OR resource_kind = @kind);
+         """;
+
+      ListByOwnerSql = $"""
+         SELECT resource_kind, resource_scope, resource_key, lease_id, owner_id, mode, fencing_token, acquired_at_ticks, expires_at_ticks, max_concurrency, metadata
+         FROM {HoldersTable}
+         WHERE owner_id = @ownerId AND expires_at_ticks > @now;
+         """;
+
+      PurgeExpiredSql = $"DELETE FROM {HoldersTable} WHERE expires_at_ticks <= @now;";
+   }
+
+   /// <summary>Gets the validated PostgreSQL schema name.</summary>
+   public string SchemaName { get; }
+
+   /// <summary>Gets the validated table prefix.</summary>
+   public string TablePrefix { get; }
+
+   /// <summary>Gets a value indicating whether tables are created as <c>UNLOGGED</c>.</summary>
+   public bool UseUnloggedTables { get; }
+
+   /// <summary>Gets the quoted fencing-watermark table identifier.</summary>
+   public string FencesTable { get; }
+
+   /// <summary>Gets the quoted active-holders table identifier.</summary>
+   public string HoldersTable { get; }
+
+   /// <summary>Gets the schema creation DDL statement.</summary>
+   public string CreateSchemaSql { get; }
+
+   /// <summary>Gets the transaction-scoped advisory serialization lock statement.</summary>
+   public string AdvisoryXactLockSql { get; }
+
+   /// <summary>Gets the single-roundtrip atomic CTE acquisition statement.</summary>
+   public string TryAcquireAtomicSql { get; }
+
+   /// <summary>Gets the single-roundtrip atomic CTE read-to-exclusive upgrade statement.</summary>
+   public string UpgradeAtomicSql { get; }
+
+   /// <summary>Gets the single-roundtrip atomic CTE exclusive-to-read downgrade statement.</summary>
+   public string DowngradeAtomicSql { get; }
+
+   /// <summary>Gets the fencing-token guarded renewal statement.</summary>
+   public string RenewSql { get; }
+
+   /// <summary>Gets the fencing-token guarded release statement.</summary>
+   public string ReleaseSql { get; }
+
+   /// <summary>Gets the force-revoke-all statement.</summary>
+   public string ForceRevokeAllSql { get; }
+
+   /// <summary>Gets the force-revoke-single statement.</summary>
+   public string ForceRevokeSingleSql { get; }
+
+   /// <summary>Gets the bulk revoke-by-owner statement returning affected resources.</summary>
+   public string RevokeByOwnerSql { get; }
+
+   /// <summary>Gets the inspect resource statement.</summary>
+   public string InspectSql { get; }
+
+   /// <summary>Gets the active listing statement.</summary>
+   public string ListActiveSql { get; }
+
+   /// <summary>Gets the active listing by owner statement.</summary>
+   public string ListByOwnerSql { get; }
+
+   /// <summary>Gets the global expired-entry purge statement.</summary>
+   public string PurgeExpiredSql { get; }
+
+   internal static void ValidateIdentifier(string identifier, string paramName)
+   {
+      if (string.IsNullOrWhiteSpace(identifier) || identifier.Length > 48)
+      {
+         throw new ArgumentException("PostgreSQL identifier must be 1 to 48 characters.", paramName);
+      }
+
+      for (var i = 0; i < identifier.Length; i++)
+      {
+         var ch = identifier[i];
+         var valid = (ch >= 'a' && ch <= 'z')
+            || (ch >= 'A' && ch <= 'Z')
+            || ch == '_'
+            || (i > 0 && ch >= '0' && ch <= '9');
+
+         if (!valid)
+         {
+            throw new ArgumentException($"PostgreSQL identifier '{identifier}' contains invalid character '{ch}'.", paramName);
+         }
+      }
+   }
+}
