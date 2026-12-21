@@ -230,6 +230,7 @@ public sealed class AuditLeaseObserver : ILeaseObserver, IAsyncDisposable, IDisp
          }
          catch
          {
+            // ignored
          }
       }
    }
