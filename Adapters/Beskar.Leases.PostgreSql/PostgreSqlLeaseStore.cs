@@ -203,7 +203,7 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
       {
          throw new OperationCanceledException(ex.Message, ex, ct);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (Exception ex) when (!ct.IsCancellationRequested)
       {
          return new(LeaseError.StoreUnavailable($"PostgreSQL lease acquire failed: {ex.Message}"));
       }
@@ -253,7 +253,7 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
       {
          throw new OperationCanceledException(ex.Message, ex, ct);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (Exception ex) when (!ct.IsCancellationRequested)
       {
          return new(LeaseError.StoreUnavailable($"PostgreSQL lease renew failed: {ex.Message}"));
       }
@@ -288,7 +288,7 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
       {
          throw new OperationCanceledException(ex.Message, ex, ct);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (Exception ex) when (!ct.IsCancellationRequested)
       {
          return new(LeaseError.StoreUnavailable($"PostgreSQL lease release failed: {ex.Message}"));
       }
@@ -384,7 +384,7 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
       {
          throw new OperationCanceledException(ex.Message, ex, ct);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (Exception ex) when (!ct.IsCancellationRequested)
       {
          return new(LeaseError.StoreUnavailable($"PostgreSQL lease upgrade failed: {ex.Message}"));
       }
@@ -479,7 +479,7 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
       {
          throw new OperationCanceledException(ex.Message, ex, ct);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (Exception ex) when (!ct.IsCancellationRequested)
       {
          return new(LeaseError.StoreUnavailable($"PostgreSQL lease downgrade failed: {ex.Message}"));
       }
@@ -517,7 +517,7 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
       {
          throw new OperationCanceledException(ex.Message, ex, ct);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (Exception ex) when (!ct.IsCancellationRequested)
       {
          return new(LeaseError.StoreUnavailable($"PostgreSQL force revoke failed: {ex.Message}"));
       }
@@ -562,7 +562,7 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
       {
          throw new OperationCanceledException(ex.Message, ex, ct);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (Exception ex) when (!ct.IsCancellationRequested)
       {
          return new(LeaseError.StoreUnavailable($"PostgreSQL revoke by owner failed: {ex.Message}"));
       }
@@ -600,7 +600,7 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
       {
          throw new OperationCanceledException(ex.Message, ex, ct);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (Exception ex) when (!ct.IsCancellationRequested)
       {
          return new(LeaseError.StoreUnavailable($"PostgreSQL inspect failed: {ex.Message}"));
       }
@@ -646,7 +646,7 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
       {
          throw new OperationCanceledException(ex.Message, ex, ct);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (Exception ex) when (!ct.IsCancellationRequested)
       {
          return new(LeaseError.StoreUnavailable($"PostgreSQL list active failed: {ex.Message}"));
       }
@@ -691,7 +691,7 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
       {
          throw new OperationCanceledException(ex.Message, ex, ct);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (Exception ex) when (!ct.IsCancellationRequested)
       {
          return new(LeaseError.StoreUnavailable($"PostgreSQL list by owner failed: {ex.Message}"));
       }
@@ -719,7 +719,7 @@ public sealed class PostgreSqlLeaseStore : ILeaseStore
       {
          throw new OperationCanceledException(ex.Message, ex, ct);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (Exception ex) when (!ct.IsCancellationRequested)
       {
          return new(LeaseError.StoreUnavailable($"PostgreSQL purge failed: {ex.Message}"));
       }

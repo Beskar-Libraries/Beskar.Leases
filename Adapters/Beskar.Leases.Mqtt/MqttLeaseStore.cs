@@ -359,8 +359,17 @@ public sealed class MqttLeaseStore : IWaitableLeaseStore
 
          return new(response.Success.Payload);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (OperationCanceledException) when (ct.IsCancellationRequested)
       {
+         throw;
+      }
+      catch (Exception ex)
+      {
+         if (ct.IsCancellationRequested)
+         {
+            throw new OperationCanceledException(ct);
+         }
+
          return new(LeaseError.StoreUnavailable($"MQTT lease request failed: {ex.Message}"));
       }
    }

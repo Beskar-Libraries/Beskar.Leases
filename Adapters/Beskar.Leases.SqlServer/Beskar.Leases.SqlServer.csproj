@@ -14,6 +14,7 @@
 
    <ItemGroup>
       <PackageReference Include="Beskar.Memory" />
+      <PackageReference Include="Microsoft.Bcl.Cryptography" />
       <PackageReference Include="Microsoft.Data.SqlClient" />
    </ItemGroup>
 

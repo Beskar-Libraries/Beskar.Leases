@@ -276,7 +276,7 @@ public sealed class SqlServerAppLockLeaseStore : ILeaseStore
       {
          throw new OperationCanceledException(ex.Message, ex, ct);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (Exception ex) when (!ct.IsCancellationRequested)
       {
          return new(LeaseError.StoreUnavailable($"SQL Server sp_getapplock failed: {ex.Message}"));
       }
@@ -474,7 +474,7 @@ public sealed class SqlServerAppLockLeaseStore : ILeaseStore
       {
          throw new OperationCanceledException(ex.Message, ex, ct);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (Exception ex) when (!ct.IsCancellationRequested)
       {
          return new(LeaseError.StoreUnavailable($"SQL Server sp_getapplock upgrade failed: {ex.Message}"));
       }

@@ -140,7 +140,7 @@ public sealed class PostgresListenNotifyBus : ILeaseNotificationBus
          cmd.Parameters.AddWithValue("payload", NpgsqlDbType.Text, payload);
          await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (Exception) when (!ct.IsCancellationRequested)
       {
          // ignored
       }
@@ -163,7 +163,7 @@ public sealed class PostgresListenNotifyBus : ILeaseNotificationBus
          {
             await StartAsync(ct).ConfigureAwait(false);
          }
-         catch (Exception ex) when (ex is not OperationCanceledException)
+         catch (Exception) when (!ct.IsCancellationRequested)
          {
             return false;
          }

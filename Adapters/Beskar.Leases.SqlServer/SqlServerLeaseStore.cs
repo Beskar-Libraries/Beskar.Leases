@@ -152,7 +152,7 @@ public sealed class SqlServerLeaseStore : ILeaseStore
       {
          throw new OperationCanceledException(ex.Message, ex, ct);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (Exception ex) when (!ct.IsCancellationRequested)
       {
          return new(LeaseError.StoreUnavailable($"SQL Server lease acquire failed: {ex.Message}"));
       }
@@ -204,7 +204,7 @@ public sealed class SqlServerLeaseStore : ILeaseStore
       {
          throw new OperationCanceledException(ex.Message, ex, ct);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (Exception ex) when (!ct.IsCancellationRequested)
       {
          return new(LeaseError.StoreUnavailable($"SQL Server lease renew failed: {ex.Message}"));
       }
@@ -241,7 +241,7 @@ public sealed class SqlServerLeaseStore : ILeaseStore
       {
          throw new OperationCanceledException(ex.Message, ex, ct);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (Exception ex) when (!ct.IsCancellationRequested)
       {
          return new(LeaseError.StoreUnavailable($"SQL Server lease release failed: {ex.Message}"));
       }
@@ -316,7 +316,7 @@ public sealed class SqlServerLeaseStore : ILeaseStore
       {
          throw new OperationCanceledException(ex.Message, ex, ct);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (Exception ex) when (!ct.IsCancellationRequested)
       {
          return new(LeaseError.StoreUnavailable($"SQL Server lease upgrade failed: {ex.Message}"));
       }
@@ -390,7 +390,7 @@ public sealed class SqlServerLeaseStore : ILeaseStore
       {
          throw new OperationCanceledException(ex.Message, ex, ct);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (Exception ex) when (!ct.IsCancellationRequested)
       {
          return new(LeaseError.StoreUnavailable($"SQL Server lease downgrade failed: {ex.Message}"));
       }
@@ -430,7 +430,7 @@ public sealed class SqlServerLeaseStore : ILeaseStore
       {
          throw new OperationCanceledException(ex.Message, ex, ct);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (Exception ex) when (!ct.IsCancellationRequested)
       {
          return new(LeaseError.StoreUnavailable($"SQL Server force revoke failed: {ex.Message}"));
       }
@@ -477,7 +477,7 @@ public sealed class SqlServerLeaseStore : ILeaseStore
       {
          throw new OperationCanceledException(ex.Message, ex, ct);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (Exception ex) when (!ct.IsCancellationRequested)
       {
          return new(LeaseError.StoreUnavailable($"SQL Server revoke by owner failed: {ex.Message}"));
       }
@@ -517,7 +517,7 @@ public sealed class SqlServerLeaseStore : ILeaseStore
       {
          throw new OperationCanceledException(ex.Message, ex, ct);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (Exception ex) when (!ct.IsCancellationRequested)
       {
          return new(LeaseError.StoreUnavailable($"SQL Server inspect failed: {ex.Message}"));
       }
@@ -565,7 +565,7 @@ public sealed class SqlServerLeaseStore : ILeaseStore
       {
          throw new OperationCanceledException(ex.Message, ex, ct);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (Exception ex) when (!ct.IsCancellationRequested)
       {
          return new(LeaseError.StoreUnavailable($"SQL Server list active failed: {ex.Message}"));
       }
@@ -612,7 +612,7 @@ public sealed class SqlServerLeaseStore : ILeaseStore
       {
          throw new OperationCanceledException(ex.Message, ex, ct);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (Exception ex) when (!ct.IsCancellationRequested)
       {
          return new(LeaseError.StoreUnavailable($"SQL Server list by owner failed: {ex.Message}"));
       }
@@ -642,7 +642,7 @@ public sealed class SqlServerLeaseStore : ILeaseStore
       {
          throw new OperationCanceledException(ex.Message, ex, ct);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (Exception ex) when (!ct.IsCancellationRequested)
       {
          return new(LeaseError.StoreUnavailable($"SQL Server purge failed: {ex.Message}"));
       }

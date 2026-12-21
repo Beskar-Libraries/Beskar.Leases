@@ -81,11 +81,20 @@ public sealed class RaftLeaseStore : IWaitableLeaseStore
          var reply = await _node.ProposeAsync(cmd, ct).ConfigureAwait(false);
          return RaftLeaseWireProtocol.DecodeGrantReply(reply.Span);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (OperationCanceledException) when (ct.IsCancellationRequested)
+      {
+         throw;
+      }
+      catch (Exception ex)
       {
          if (ct.IsCancellationRequested)
          {
             throw new OperationCanceledException(ct);
+         }
+
+         if (Volatile.Read(ref _disposed) != 0)
+         {
+            return new(LeaseError.StoreDisposed());
          }
 
          if (!IsLeader)
@@ -138,11 +147,20 @@ public sealed class RaftLeaseStore : IWaitableLeaseStore
             ? new(new DateTimeOffset(decoded.Success, TimeSpan.Zero))
             : new(LeaseError.CorruptedData("Raft lease renew reply contained out-of-range UTC ticks."));
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (OperationCanceledException) when (ct.IsCancellationRequested)
+      {
+         throw;
+      }
+      catch (Exception ex)
       {
          if (ct.IsCancellationRequested)
          {
             throw new OperationCanceledException(ct);
+         }
+
+         if (Volatile.Read(ref _disposed) != 0)
+         {
+            return new(LeaseError.StoreDisposed());
          }
 
          if (!IsLeader)
@@ -178,11 +196,20 @@ public sealed class RaftLeaseStore : IWaitableLeaseStore
          var reply = await _node.ProposeAsync(cmd, ct).ConfigureAwait(false);
          return RaftLeaseWireProtocol.DecodeVoidReply(reply.Span);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (OperationCanceledException) when (ct.IsCancellationRequested)
+      {
+         throw;
+      }
+      catch (Exception ex)
       {
          if (ct.IsCancellationRequested)
          {
             throw new OperationCanceledException(ct);
+         }
+
+         if (Volatile.Read(ref _disposed) != 0)
+         {
+            return new(LeaseError.StoreDisposed());
          }
 
          if (!IsLeader)
@@ -226,11 +253,20 @@ public sealed class RaftLeaseStore : IWaitableLeaseStore
          var reply = await _node.ProposeAsync(cmd, ct).ConfigureAwait(false);
          return RaftLeaseWireProtocol.DecodeGrantReply(reply.Span);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (OperationCanceledException) when (ct.IsCancellationRequested)
+      {
+         throw;
+      }
+      catch (Exception ex)
       {
          if (ct.IsCancellationRequested)
          {
             throw new OperationCanceledException(ct);
+         }
+
+         if (Volatile.Read(ref _disposed) != 0)
+         {
+            return new(LeaseError.StoreDisposed());
          }
 
          if (!IsLeader)
@@ -274,11 +310,20 @@ public sealed class RaftLeaseStore : IWaitableLeaseStore
          var reply = await _node.ProposeAsync(cmd, ct).ConfigureAwait(false);
          return RaftLeaseWireProtocol.DecodeGrantReply(reply.Span);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (OperationCanceledException) when (ct.IsCancellationRequested)
+      {
+         throw;
+      }
+      catch (Exception ex)
       {
          if (ct.IsCancellationRequested)
          {
             throw new OperationCanceledException(ct);
+         }
+
+         if (Volatile.Read(ref _disposed) != 0)
+         {
+            return new(LeaseError.StoreDisposed());
          }
 
          if (!IsLeader)
@@ -322,11 +367,20 @@ public sealed class RaftLeaseStore : IWaitableLeaseStore
             ? new((int)decoded.Success)
             : new(LeaseError.CorruptedData("Raft force revoke reply contained an out-of-range count."));
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (OperationCanceledException) when (ct.IsCancellationRequested)
+      {
+         throw;
+      }
+      catch (Exception ex)
       {
          if (ct.IsCancellationRequested)
          {
             throw new OperationCanceledException(ct);
+         }
+
+         if (Volatile.Read(ref _disposed) != 0)
+         {
+            return new(LeaseError.StoreDisposed());
          }
 
          if (!IsLeader)
@@ -367,11 +421,20 @@ public sealed class RaftLeaseStore : IWaitableLeaseStore
          var reply = await _node.ProposeAsync(cmd, ct).ConfigureAwait(false);
          return RaftLeaseWireProtocol.DecodeResourcesReply(reply.Span);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (OperationCanceledException) when (ct.IsCancellationRequested)
+      {
+         throw;
+      }
+      catch (Exception ex)
       {
          if (ct.IsCancellationRequested)
          {
             throw new OperationCanceledException(ct);
+         }
+
+         if (Volatile.Read(ref _disposed) != 0)
+         {
+            return new(LeaseError.StoreDisposed());
          }
 
          if (!IsLeader)
@@ -440,11 +503,20 @@ public sealed class RaftLeaseStore : IWaitableLeaseStore
             ? new((int)decoded.Success)
             : new(LeaseError.CorruptedData("Raft purge reply contained an out-of-range count."));
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (OperationCanceledException) when (ct.IsCancellationRequested)
+      {
+         throw;
+      }
+      catch (Exception ex)
       {
          if (ct.IsCancellationRequested)
          {
             throw new OperationCanceledException(ct);
+         }
+
+         if (Volatile.Read(ref _disposed) != 0)
+         {
+            return new(LeaseError.StoreDisposed());
          }
 
          if (!IsLeader)

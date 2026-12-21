@@ -288,7 +288,7 @@ public sealed class PostgresAdvisoryLeaseStore : ILeaseStore
       {
          throw new OperationCanceledException(ex.Message, ex, ct);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (Exception ex) when (!ct.IsCancellationRequested)
       {
          return new(LeaseError.StoreUnavailable($"PostgreSQL advisory lock failed: {ex.Message}"));
       }
@@ -502,7 +502,7 @@ public sealed class PostgresAdvisoryLeaseStore : ILeaseStore
       {
          throw new OperationCanceledException(ex.Message, ex, ct);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (Exception ex) when (!ct.IsCancellationRequested)
       {
          return new(LeaseError.StoreUnavailable($"PostgreSQL advisory upgrade failed: {ex.Message}"));
       }
@@ -584,7 +584,7 @@ public sealed class PostgresAdvisoryLeaseStore : ILeaseStore
       {
          throw new OperationCanceledException(ex.Message, ex, ct);
       }
-      catch (Exception ex) when (ex is not OperationCanceledException)
+      catch (Exception ex) when (!ct.IsCancellationRequested)
       {
          return new(LeaseError.StoreUnavailable($"PostgreSQL advisory downgrade failed: {ex.Message}"));
       }

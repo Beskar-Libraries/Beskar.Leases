@@ -127,12 +127,12 @@ if (result.Failed)
 // Writer-fair Reader-Writer lock with atomic upgrade and downgrade
 var readLease = await PlatformLeases.OrdersTable.AcquireReadAsync(manager);
 
-if (readLease.IsSuccess)
+if (readLease.HasValue)
 {
    await using var rw = readLease.Success;
    var upgraded = await rw.UpgradeToWriteAsync();
 
-   if (upgraded.IsSuccess)
+   if (upgraded.HasValue)
    {
       await MigrateOrdersSchemaAsync(upgraded.Success.Value);
       await rw.DowngradeToReadAsync();
@@ -142,7 +142,7 @@ if (readLease.IsSuccess)
 // Counting semaphore permit (at most 3 concurrent Stripe workers cluster-wide)
 var permitLease = await PlatformLeases.StripeWorkers.AcquirePermitAsync(manager);
 
-if (permitLease.IsSuccess)
+if (permitLease.HasValue)
 {
    await using var permit = permitLease.Success;
    await CallStripeApiAsync(permit.LostToken);

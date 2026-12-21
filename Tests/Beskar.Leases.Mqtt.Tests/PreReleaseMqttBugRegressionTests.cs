@@ -42,7 +42,7 @@ public sealed class PreReleaseMqttBugRegressionTests
          await pubClient.ConnectAsync(new ConnectOptionsBuilder(ep).WithProtocolVersion(MqttProtocolVersion.V50).WithClientId("pub-late").Build());
 
          var waitTask = subBus.WaitForReleaseAsync(res, TimeSpan.FromSeconds(3)).AsTask();
-         await Task.Delay(50);
+         await WaitUntilWaiterRegisteredAsync(subBus);
          await pubBus.PublishReleasedAsync(res);
 
          var woke = await waitTask;
@@ -127,7 +127,7 @@ public sealed class PreReleaseMqttBugRegressionTests
 
          var res = LeaseResource.Global("mqtt-after-reconnect");
          var waitTask = subBus.WaitForReleaseAsync(res, TimeSpan.FromSeconds(3)).AsTask();
-         await Task.Delay(50);
+         await WaitUntilWaiterRegisteredAsync(subBus);
          await pubBus.PublishReleasedAsync(res);
 
          var woke = await waitTask;
@@ -141,5 +141,17 @@ public sealed class PreReleaseMqttBugRegressionTests
          await broker.StopAsync();
          await broker.DisposeAsync();
       }
+   }
+
+   private static async Task WaitUntilWaiterRegisteredAsync(MqttLeaseNotificationBus bus)
+   {
+      var deadline = Environment.TickCount64 + 2_000;
+
+      while (bus.PendingWaiterCount < 1 && Environment.TickCount64 < deadline)
+      {
+         await Task.Delay(5);
+      }
+
+      await Assert.That(bus.PendingWaiterCount).IsGreaterThanOrEqualTo(1);
    }
 }

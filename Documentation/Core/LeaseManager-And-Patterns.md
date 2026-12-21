@@ -48,7 +48,7 @@ Pass `new LeaseAcquireOptions(AllowReentry: true)` or call `manager.AcquireReent
 var batchResult = await manager.AcquireAllAsync(
    [LeaseResource.Entity("account", fromId), LeaseResource.Entity("account", toId)]);
 
-if (batchResult.IsSuccess)
+if (batchResult.HasValue)
 {
    await using var batch = batchResult.Success;
    await TransferFundsAsync(fromId, toId, batch.LostToken);

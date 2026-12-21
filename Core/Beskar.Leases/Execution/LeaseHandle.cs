@@ -36,6 +36,7 @@ internal sealed class LeaseHandle : ILeaseHandle
    private int _state;
    private int _serverConfirmedLost;
    private int _serverReleased;
+   private int _fencingTokenUncertain;
    private int _disposed;
 
    public LeaseHandle(
@@ -236,14 +237,30 @@ internal sealed class LeaseHandle : ILeaseHandle
             return new(LeaseError.LeaseLost(Resource));
          }
 
+         ct.ThrowIfCancellationRequested();
+
          var opStartClockTicks = CaptureLocalClockTicks(_timeProvider);
-         var result = await _store.UpgradeAsync(Resource, LeaseId, FencingToken, upgradeTtl, ct).ConfigureAwait(false);
+         Result<LeaseGrant, LeaseError> result;
+
+         try
+         {
+            result = await _store.UpgradeAsync(Resource, LeaseId, FencingToken, upgradeTtl, ct).ConfigureAwait(false);
+         }
+         catch (OperationCanceledException)
+         {
+            Volatile.Write(ref _fencingTokenUncertain, 1);
+            throw;
+         }
 
          if (result.Failed)
          {
             if (result.Error.Code == LeaseErrorCode.LeaseLost)
             {
                SignalLost(LeaseErrorCode.LeaseLost, serverConfirmed: true);
+            }
+            else if (result.Error.Code == LeaseErrorCode.StoreUnavailable)
+            {
+               Volatile.Write(ref _fencingTokenUncertain, 1);
             }
 
             return new(result.Error);
@@ -291,14 +308,30 @@ internal sealed class LeaseHandle : ILeaseHandle
             return new(LeaseError.LeaseLost(Resource));
          }
 
+         ct.ThrowIfCancellationRequested();
+
          var opStartClockTicks = CaptureLocalClockTicks(_timeProvider);
-         var result = await _store.DowngradeAsync(Resource, LeaseId, FencingToken, downgradeTtl, ct).ConfigureAwait(false);
+         Result<LeaseGrant, LeaseError> result;
+
+         try
+         {
+            result = await _store.DowngradeAsync(Resource, LeaseId, FencingToken, downgradeTtl, ct).ConfigureAwait(false);
+         }
+         catch (OperationCanceledException)
+         {
+            Volatile.Write(ref _fencingTokenUncertain, 1);
+            throw;
+         }
 
          if (result.Failed)
          {
             if (result.Error.Code == LeaseErrorCode.LeaseLost)
             {
                SignalLost(LeaseErrorCode.LeaseLost, serverConfirmed: true);
+            }
+            else if (result.Error.Code == LeaseErrorCode.StoreUnavailable)
+            {
+               Volatile.Write(ref _fencingTokenUncertain, 1);
             }
 
             return new(result.Error);
@@ -367,6 +400,19 @@ internal sealed class LeaseHandle : ILeaseHandle
          currentToken = FencingToken;
          currentMode = Mode;
          result = await _store.ReleaseAsync(Resource, LeaseId, currentToken, ct).ConfigureAwait(false);
+
+         if (result.Failed
+            && result.Error.Code == LeaseErrorCode.LeaseLost
+            && Volatile.Read(ref _fencingTokenUncertain) != 0)
+         {
+            var revoked = await _store.ForceRevokeAsync(Resource, LeaseId, ct).ConfigureAwait(false);
+
+            if (revoked.IsSuccess && revoked.Success > 0)
+            {
+               result = new();
+            }
+         }
+
          Volatile.Write(ref _serverReleased, 1);
       }
       finally
@@ -616,6 +662,19 @@ internal sealed class LeaseHandle : ILeaseHandle
             }
 
             var released = await _store.ReleaseAsync(Resource, LeaseId, FencingToken, CancellationToken.None).ConfigureAwait(false);
+
+            if (released.Failed
+               && released.Error.Code == LeaseErrorCode.LeaseLost
+               && Volatile.Read(ref _fencingTokenUncertain) != 0)
+            {
+               var revoked = await _store.ForceRevokeAsync(Resource, LeaseId, CancellationToken.None).ConfigureAwait(false);
+
+               if (revoked.IsSuccess && revoked.Success > 0)
+               {
+                  released = new();
+               }
+            }
+
             Volatile.Write(ref _serverReleased, 1);
 
             if (released.IsSuccess)

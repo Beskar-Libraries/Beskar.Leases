@@ -146,4 +146,101 @@ public sealed class PreReleaseRaftBugRegressionTests
       await Assert.That(RaftLeaseWireProtocol.DecodeLongReply((await sm.ApplyAsync(force, 2UL)).Span).Error.Code).IsEqualTo(LeaseErrorCode.CorruptedData);
       await Assert.That(RaftLeaseWireProtocol.DecodeResourcesReply((await sm.ApplyAsync(owner, 3UL)).Span).Error.Code).IsEqualTo(LeaseErrorCode.CorruptedData);
    }
+
+   [Test]
+   public async Task RaftStoreConvertsMidFlightLeaderDisposalTaskCanceledIntoNotLeaderOrUnavailableError()
+   {
+      string[] nodeIds = ["tc1", "tc2", "tc3"];
+      var memOptions = new MemoryTransportOptions();
+      var endpoints = nodeIds.ToDictionary(id => id, id => new MemoryEndPoint($"test-raft-tce-{id}-{Guid.NewGuid():N}"));
+
+      var machines = new List<RaftLeaseStateMachine>();
+      var nodes = new List<RaftNode>();
+      var stores = new List<RaftLeaseStore>();
+
+      try
+      {
+         for (var i = 0; i < nodeIds.Length; i++)
+         {
+            var id = nodeIds[i];
+            var peers = nodeIds.Where(p => p != id).ToList();
+            var peerEndpoints = peers.Select(p => new RaftPeerEndpoint(p, endpoints[p], () => new MemoryNetworkClient(memOptions))).ToList();
+            var listener = new MemoryNetworkListener(endpoints[id], memOptions);
+            var transport = new RaftNetworkTransport(listener, peerEndpoints);
+            var options = new RaftNodeOptions
+            {
+               NodeId = id,
+               Peers = peers,
+               ElectionTimeoutMin = TimeSpan.FromMilliseconds(70),
+               ElectionTimeoutMax = TimeSpan.FromMilliseconds(140),
+               HeartbeatInterval = TimeSpan.FromMilliseconds(20)
+            };
+
+            var sm = new RaftLeaseStateMachine();
+            var node = new RaftNode(options, new InMemoryRaftLogStorage(), sm, transport);
+            var store = new RaftLeaseStore(node, sm);
+            machines.Add(sm);
+            nodes.Add(node);
+            stores.Add(store);
+         }
+
+         for (var i = 0; i < nodes.Count; i++)
+         {
+            await nodes[i].StartAsync();
+         }
+
+         var leaderIdx = -1;
+         var deadline = Environment.TickCount64 + 5_000;
+
+         while (leaderIdx < 0 && Environment.TickCount64 < deadline)
+         {
+            for (var i = 0; i < stores.Count; i++)
+            {
+               if (stores[i].IsLeader)
+               {
+                  leaderIdx = i;
+                  break;
+               }
+            }
+
+            if (leaderIdx < 0)
+            {
+               await Task.Delay(15);
+            }
+         }
+
+         await Assert.That(leaderIdx).IsGreaterThanOrEqualTo(0);
+
+         var leaderNode = nodes[leaderIdx];
+         var leaderStore = stores[leaderIdx];
+
+         var inFlightTasks = new List<Task<Beskar.Memory.Results.Result<LeaseGrant, LeaseError>>>();
+
+         for (var i = 0; i < 16; i++)
+         {
+            var req = new LeaseAcquireRequest(LeaseResource.Global($"tce-{i}"), LeaseMode.Exclusive, "o1", $"l-{i}", TimeSpan.FromSeconds(10));
+            inFlightTasks.Add(leaderStore.TryAcquireAsync(req, CancellationToken.None).AsTask());
+         }
+
+         await leaderNode.DisposeAsync();
+         var results = await Task.WhenAll(inFlightTasks);
+
+         for (var i = 0; i < results.Length; i++)
+         {
+            if (results[i].Failed)
+            {
+               await Assert.That(results[i].Error.Code is LeaseErrorCode.NotLeader or LeaseErrorCode.StoreUnavailable or LeaseErrorCode.StoreDisposed).IsTrue();
+            }
+         }
+      }
+      finally
+      {
+         for (var i = 0; i < stores.Count; i++)
+         {
+            try { await stores[i].DisposeAsync(); } catch { }
+            try { await nodes[i].DisposeAsync(); } catch { }
+            try { await machines[i].DisposeAsync(); } catch { }
+         }
+      }
+   }
 }

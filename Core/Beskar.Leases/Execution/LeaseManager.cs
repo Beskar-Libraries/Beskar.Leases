@@ -560,6 +560,8 @@ public sealed class LeaseManager : ILeaseManager
       int slotIndex,
       CancellationToken ct)
    {
+      ct.ThrowIfCancellationRequested();
+
       var autoRenew = options.AutoRenew ?? _options.AutoRenew;
       var leaseId = NextLeaseId();
       var acquireStartClockTicks = LeaseHandle.CaptureLocalClockTicks(_timeProvider);
@@ -572,7 +574,7 @@ public sealed class LeaseManager : ILeaseManager
          return ValueTask.FromResult(FinalizeTryAcquire(task.Result, resource, mode, resolvedTtl, autoRenew, acquireStartClockTicks, flowScope, slotIndex));
       }
 
-      return AwaitTryAcquireAsync(task, resource, mode, resolvedTtl, autoRenew, acquireStartClockTicks, flowScope, slotIndex);
+      return AwaitTryAcquireAsync(task, resource, leaseId, mode, resolvedTtl, autoRenew, acquireStartClockTicks, flowScope, slotIndex);
    }
 
    private async ValueTask<Result<ILeaseHandle, LeaseError>> AcquireFromPendingFirstAttemptAsync(
@@ -660,7 +662,7 @@ public sealed class LeaseManager : ILeaseManager
             {
                signaled = await waitable.WaitForReleaseAsync(resource, storeWait, mode, ct).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException && !ct.IsCancellationRequested)
+            catch (Exception) when (!ct.IsCancellationRequested)
             {
                signaled = false;
             }
@@ -687,7 +689,7 @@ public sealed class LeaseManager : ILeaseManager
             {
                signaled = await _notificationBus.WaitForReleaseAsync(resource, busWait, ct).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException && !ct.IsCancellationRequested)
+            catch (Exception) when (!ct.IsCancellationRequested)
             {
                signaled = false;
             }
@@ -916,6 +918,7 @@ public sealed class LeaseManager : ILeaseManager
    private async ValueTask<Result<ILeaseHandle, LeaseError>> AwaitTryAcquireAsync(
       ValueTask<Result<LeaseGrant, LeaseError>> pending,
       LeaseResource resource,
+      string leaseId,
       LeaseMode mode,
       TimeSpan ttl,
       bool autoRenew,
@@ -923,8 +926,43 @@ public sealed class LeaseManager : ILeaseManager
       ReentrantFlowScope? flowScope,
       int slotIndex)
    {
-      var result = await pending.ConfigureAwait(false);
+      Result<LeaseGrant, LeaseError> result;
+
+      try
+      {
+         result = await pending.ConfigureAwait(false);
+      }
+      catch (OperationCanceledException)
+      {
+         await CompensateUncertainAcquireAsync(resource, leaseId).ConfigureAwait(false);
+         throw;
+      }
+
       return FinalizeTryAcquire(result, resource, mode, ttl, autoRenew, acquireStartClockTicks, flowScope, slotIndex);
+   }
+
+   private async ValueTask CompensateUncertainAcquireAsync(LeaseResource resource, string leaseId)
+   {
+      if (Volatile.Read(ref _disposed) != 0)
+      {
+         return;
+      }
+
+      using var cleanupCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+
+      try
+      {
+         var revoked = await _store.ForceRevokeAsync(resource, leaseId, cleanupCts.Token).ConfigureAwait(false);
+
+         if (revoked.IsSuccess && revoked.Success > 0)
+         {
+            await _notificationBus.PublishReleasedAsync(resource, CancellationToken.None).ConfigureAwait(false);
+         }
+      }
+      catch
+      {
+         // ignored
+      }
    }
 
    private Result<ILeaseHandle, LeaseError> FinalizeTryAcquire(

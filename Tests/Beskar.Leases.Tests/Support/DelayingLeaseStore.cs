@@ -15,18 +15,31 @@ internal sealed class DelayingLeaseStore : ILeaseStore
       _inner = inner;
    }
 
+   public Func<CancellationToken, Task>? OnAfterAcquireAsync { get; set; }
+
    public Func<CancellationToken, Task>? OnRenewAsync { get; set; }
 
    public Func<CancellationToken, Task>? OnReleaseAsync { get; set; }
 
    public Func<CancellationToken, Task>? OnUpgradeAsync { get; set; }
 
+   public Func<CancellationToken, Task>? OnAfterUpgradeAsync { get; set; }
+
    public bool FailNextRenewWithStoreUnavailable { get; set; }
 
    public int ReleaseCalls { get; private set; }
 
-   public ValueTask<Result<LeaseGrant, LeaseError>> TryAcquireAsync(LeaseAcquireRequest request, CancellationToken ct = default)
-      => _inner.TryAcquireAsync(request, ct);
+   public async ValueTask<Result<LeaseGrant, LeaseError>> TryAcquireAsync(LeaseAcquireRequest request, CancellationToken ct = default)
+   {
+      var result = await _inner.TryAcquireAsync(request, ct).ConfigureAwait(false);
+
+      if (OnAfterAcquireAsync is not null)
+      {
+         await OnAfterAcquireAsync(ct).ConfigureAwait(false);
+      }
+
+      return result;
+   }
 
    public async ValueTask<Result<DateTimeOffset, LeaseError>> RenewAsync(
       LeaseResource resource,
@@ -77,7 +90,14 @@ internal sealed class DelayingLeaseStore : ILeaseStore
          await OnUpgradeAsync(ct).ConfigureAwait(false);
       }
 
-      return await _inner.UpgradeAsync(resource, leaseId, fencingToken, ttl, ct).ConfigureAwait(false);
+      var result = await _inner.UpgradeAsync(resource, leaseId, fencingToken, ttl, ct).ConfigureAwait(false);
+
+      if (OnAfterUpgradeAsync is not null)
+      {
+         await OnAfterUpgradeAsync(ct).ConfigureAwait(false);
+      }
+
+      return result;
    }
 
    public ValueTask<Result<LeaseGrant, LeaseError>> DowngradeAsync(

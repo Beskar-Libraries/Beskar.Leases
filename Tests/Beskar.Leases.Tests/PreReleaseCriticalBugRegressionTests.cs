@@ -545,4 +545,71 @@ public sealed class PreReleaseCriticalBugRegressionTests
       await Assert.That(completed).IsTrue();
       await Assert.That(store.ActiveHolderCount).IsEqualTo(0);
    }
+
+   [Test]
+   public async Task CanceledMidFlightAcquireCompensatesCommittedServerLeaseWithoutLeaking()
+   {
+      await using var inner = new InMemoryLeaseStore();
+      var acquiredOnServer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+      await using var store = new DelayingLeaseStore(inner)
+      {
+         OnAfterAcquireAsync = async ct =>
+         {
+            acquiredOnServer.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, ct).ConfigureAwait(false);
+         }
+      };
+
+      await using var mgr = LeaseManager.CreateBuilder()
+         .WithOwnerId("cancel-acq")
+         .UseStore(store, ownsStore: false)
+         .WithDefaultTtl(TimeSpan.FromSeconds(30))
+         .WithAutoRenew(false)
+         .Build();
+
+      using var cts = new CancellationTokenSource();
+      var acquireTask = mgr.AcquireGlobalAsync("midflight-cancel-acq", ct: cts.Token).AsTask();
+      await acquiredOnServer.Task.WaitAsync(TimeSpan.FromSeconds(2));
+      await cts.CancelAsync();
+
+      await Assert.That(async () => await acquireTask).Throws<OperationCanceledException>();
+      await Assert.That(inner.ActiveHolderCount).IsEqualTo(0);
+   }
+
+   [Test]
+   public async Task CanceledMidFlightUpgradeStillReleasesUpgradedServerLeaseOnDispose()
+   {
+      await using var inner = new InMemoryLeaseStore();
+      var upgradedOnServer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+      await using var store = new DelayingLeaseStore(inner)
+      {
+         OnAfterUpgradeAsync = async ct =>
+         {
+            upgradedOnServer.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, ct).ConfigureAwait(false);
+         }
+      };
+
+      await using var mgr = LeaseManager.CreateBuilder()
+         .WithOwnerId("cancel-up")
+         .UseStore(store, ownsStore: false)
+         .WithDefaultTtl(TimeSpan.FromSeconds(30))
+         .WithAutoRenew(false)
+         .Build();
+
+      var res = LeaseResource.Table("public", "midflight-cancel-upgrade");
+      var lease = (await mgr.AcquireAsync(res, LeaseMode.Read)).Success!;
+
+      using var cts = new CancellationTokenSource();
+      var upgradeTask = lease.UpgradeToWriteAsync(ct: cts.Token).AsTask();
+      await upgradedOnServer.Task.WaitAsync(TimeSpan.FromSeconds(2));
+      await cts.CancelAsync();
+
+      await Assert.That(async () => await upgradeTask).Throws<OperationCanceledException>();
+
+      await lease.DisposeAsync();
+      await Assert.That(inner.ActiveHolderCount).IsEqualTo(0);
+   }
 }
