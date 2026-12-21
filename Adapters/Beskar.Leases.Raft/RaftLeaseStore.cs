@@ -118,9 +118,15 @@ public sealed class RaftLeaseStore : IWaitableLeaseStore
       {
          var reply = await _node.ProposeAsync(cmd, ct).ConfigureAwait(false);
          var decoded = RaftLeaseWireProtocol.DecodeLongReply(reply.Span);
-         return decoded.Failed
-            ? new(decoded.Error)
-            : new(new DateTimeOffset(decoded.Success, TimeSpan.Zero));
+
+         if (decoded.Failed)
+         {
+            return new(decoded.Error);
+         }
+
+         return LeaseValidation.IsValidUtcTicks(decoded.Success)
+            ? new(new DateTimeOffset(decoded.Success, TimeSpan.Zero))
+            : new(LeaseError.CorruptedData("Raft lease renew reply contained out-of-range UTC ticks."));
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
@@ -256,7 +262,15 @@ public sealed class RaftLeaseStore : IWaitableLeaseStore
       {
          var reply = await _node.ProposeAsync(cmd, ct).ConfigureAwait(false);
          var decoded = RaftLeaseWireProtocol.DecodeLongReply(reply.Span);
-         return decoded.Failed ? new(decoded.Error) : new((int)decoded.Success);
+
+         if (decoded.Failed)
+         {
+            return new(decoded.Error);
+         }
+
+         return decoded.Success is >= 0 and <= int.MaxValue
+            ? new((int)decoded.Success)
+            : new(LeaseError.CorruptedData("Raft force revoke reply contained an out-of-range count."));
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {
@@ -300,6 +314,7 @@ public sealed class RaftLeaseStore : IWaitableLeaseStore
    }
 
    /// <inheritdoc />
+   /// <remarks>Reads reflect the local applied Raft state machine and do not perform a quorum read barrier.</remarks>
    public ValueTask<Result<IReadOnlyList<LeaseSnapshot>, LeaseError>> InspectAsync(
       LeaseResource resource,
       CancellationToken ct = default)
@@ -308,6 +323,7 @@ public sealed class RaftLeaseStore : IWaitableLeaseStore
          : _stateMachine.LocalStore.InspectAsync(resource, ct);
 
    /// <inheritdoc />
+   /// <remarks>Reads reflect the local applied Raft state machine and do not perform a quorum read barrier.</remarks>
    public ValueTask<Result<IReadOnlyList<LeaseSnapshot>, LeaseError>> ListActiveAsync(
       LeaseResourceKind? kindFilter = null,
       string? scopePrefix = null,
@@ -317,6 +333,7 @@ public sealed class RaftLeaseStore : IWaitableLeaseStore
          : _stateMachine.LocalStore.ListActiveAsync(kindFilter, scopePrefix, ct);
 
    /// <inheritdoc />
+   /// <remarks>Reads reflect the local applied Raft state machine and do not perform a quorum read barrier.</remarks>
    public ValueTask<Result<IReadOnlyList<LeaseSnapshot>, LeaseError>> ListByOwnerAsync(
       string ownerId,
       CancellationToken ct = default)
@@ -343,7 +360,15 @@ public sealed class RaftLeaseStore : IWaitableLeaseStore
       {
          var reply = await _node.ProposeAsync(cmd, ct).ConfigureAwait(false);
          var decoded = RaftLeaseWireProtocol.DecodeLongReply(reply.Span);
-         return decoded.Failed ? new(decoded.Error) : new((int)decoded.Success);
+
+         if (decoded.Failed)
+         {
+            return new(decoded.Error);
+         }
+
+         return decoded.Success is >= 0 and <= int.MaxValue
+            ? new((int)decoded.Success)
+            : new(LeaseError.CorruptedData("Raft purge reply contained an out-of-range count."));
       }
       catch (Exception ex) when (ex is not OperationCanceledException)
       {

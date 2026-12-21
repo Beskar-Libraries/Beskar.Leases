@@ -32,7 +32,7 @@ public sealed class MqttLeaseStore : IWaitableLeaseStore
    {
       ArgumentNullException.ThrowIfNull(client);
 
-      var resolved = options ?? new MqttLeaseOptions();
+      var resolved = (options ?? new MqttLeaseOptions()).Clone();
       resolved.Validate();
 
       _client = client;
@@ -103,7 +103,15 @@ public sealed class MqttLeaseStore : IWaitableLeaseStore
       }
 
       var decoded = MqttLeaseWireProtocol.DecodeLongReply(reply.Success.Span);
-      return decoded.Failed ? new(decoded.Error) : new(new DateTimeOffset(decoded.Success, TimeSpan.Zero));
+
+      if (decoded.Failed)
+      {
+         return new(decoded.Error);
+      }
+
+      return LeaseValidation.IsValidUtcTicks(decoded.Success)
+         ? new(new DateTimeOffset(decoded.Success, TimeSpan.Zero))
+         : new(LeaseError.CorruptedData("MQTT lease renew reply contained out-of-range UTC ticks."));
    }
 
    /// <inheritdoc />
@@ -193,7 +201,15 @@ public sealed class MqttLeaseStore : IWaitableLeaseStore
       }
 
       var decoded = MqttLeaseWireProtocol.DecodeLongReply(reply.Success.Span);
-      return decoded.Failed ? new(decoded.Error) : new((int)decoded.Success);
+
+      if (decoded.Failed)
+      {
+         return new(decoded.Error);
+      }
+
+      return decoded.Success is >= 0 and <= int.MaxValue
+         ? new((int)decoded.Success)
+         : new(LeaseError.CorruptedData("MQTT force revoke reply contained an out-of-range count."));
    }
 
    /// <inheritdoc />
@@ -287,7 +303,15 @@ public sealed class MqttLeaseStore : IWaitableLeaseStore
       }
 
       var decoded = MqttLeaseWireProtocol.DecodeLongReply(reply.Success.Span);
-      return decoded.Failed ? new(decoded.Error) : new((int)decoded.Success);
+
+      if (decoded.Failed)
+      {
+         return new(decoded.Error);
+      }
+
+      return decoded.Success is >= 0 and <= int.MaxValue
+         ? new((int)decoded.Success)
+         : new(LeaseError.CorruptedData("MQTT purge reply contained an out-of-range count."));
    }
 
    /// <inheritdoc />
@@ -324,13 +348,20 @@ public sealed class MqttLeaseStore : IWaitableLeaseStore
          .WithCorrelationData(correlationBytes)
          .Build();
 
-      var response = await _client.RequestAsync(request, _options.RequestTimeout, ct).ConfigureAwait(false);
-
-      if (response.Failed)
+      try
       {
-         return new(LeaseError.StoreUnavailable($"MQTT lease request failed: {response.Error.Detail}"));
-      }
+         var response = await _client.RequestAsync(request, _options.RequestTimeout, ct).ConfigureAwait(false);
 
-      return new(response.Success.Payload);
+         if (response.Failed)
+         {
+            return new(LeaseError.StoreUnavailable($"MQTT lease request failed: {response.Error.Detail}"));
+         }
+
+         return new(response.Success.Payload);
+      }
+      catch (Exception ex) when (ex is not OperationCanceledException)
+      {
+         return new(LeaseError.StoreUnavailable($"MQTT lease request failed: {ex.Message}"));
+      }
    }
 }

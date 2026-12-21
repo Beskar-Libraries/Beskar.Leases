@@ -10,6 +10,10 @@ namespace Beskar.Leases.Mqtt;
 
 internal static class MqttLeaseWireProtocol
 {
+   private const int MinEncodedResourceBytes = 9;
+   private const int MinEncodedSnapshotBytes = 50;
+   private const int MaxInitialListCapacity = 1024;
+
    public const byte OpAcquire = 1;
    public const byte OpRenew = 2;
    public const byte OpRelease = 3;
@@ -359,18 +363,39 @@ internal static class MqttLeaseWireProtocol
          return new(LeaseError.CorruptedData("Invalid lease mode in MQTT grant reply."));
       }
 
-      if (!LeaseBinaryCodec.TryReadUtf8String(ref reader, out var ownerId)
-         || !LeaseBinaryCodec.TryReadUtf8String(ref reader, out var leaseId)
+      if (!LeaseBinaryCodec.TryReadUtf8String(ref reader, out var ownerId, LeaseValidation.MaxIdentifierLength * 4)
+         || !LeaseBinaryCodec.TryReadUtf8String(ref reader, out var leaseId, LeaseValidation.MaxIdentifierLength * 4)
          || reader.BytesRemaining < 32)
       {
          return new(LeaseError.CorruptedData("Truncated MQTT grant fields."));
       }
 
+      if (LeaseValidation.ValidateOwnerId(ownerId).Failed || LeaseValidation.ValidateOwnerId(leaseId).Failed)
+      {
+         return new(LeaseError.CorruptedData("Invalid owner or lease identifier in MQTT grant reply."));
+      }
+
       var token = new FencingToken(reader.ReadLittleEndian<ulong>());
-      var acquired = new DateTimeOffset(reader.ReadLittleEndian<long>(), TimeSpan.Zero);
-      var expires = new DateTimeOffset(reader.ReadLittleEndian<long>(), TimeSpan.Zero);
+
+      if (!token.IsValid)
+      {
+         return new(LeaseError.CorruptedData("Invalid zero fencing token in MQTT grant reply."));
+      }
+
+      if (!LeaseBinaryCodec.TryReadUtcDateTimeOffset(ref reader, out var acquired)
+         || !LeaseBinaryCodec.TryReadUtcDateTimeOffset(ref reader, out var expires)
+         || reader.BytesRemaining != 8)
+      {
+         return new(LeaseError.CorruptedData("Invalid timestamp or trailing bytes in MQTT grant reply."));
+      }
+
       var active = reader.ReadLittleEndian<int>();
       var maxConc = reader.ReadLittleEndian<int>();
+
+      if (active < 1 || maxConc < 1)
+      {
+         return new(LeaseError.CorruptedData("Invalid holder or concurrency counts in MQTT grant reply."));
+      }
 
       return new(new LeaseGrant(resource, (LeaseMode)rawMode, ownerId, leaseId, token, acquired, expires, active, maxConc));
    }
@@ -389,9 +414,12 @@ internal static class MqttLeaseWireProtocol
          return new(ReadError(ref reader));
       }
 
-      return reader.BytesRemaining < 8
-         ? new(LeaseError.CorruptedData("Truncated MQTT numeric reply."))
-         : new(reader.ReadLittleEndian<long>());
+      if (reader.BytesRemaining != 8)
+      {
+         return new(LeaseError.CorruptedData("Invalid MQTT numeric reply length."));
+      }
+
+      return new(reader.ReadLittleEndian<long>());
    }
 
    public static VoidResult<LeaseError> DecodeVoidReply(ReadOnlySpan<byte> payload)
@@ -402,7 +430,15 @@ internal static class MqttLeaseWireProtocol
       }
 
       var reader = new ByteReader(payload);
-      return reader.ReadByte() != 0 ? new() : new(ReadError(ref reader));
+
+      if (reader.ReadByte() == 0)
+      {
+         return new(ReadError(ref reader));
+      }
+
+      return reader.BytesRemaining == 0
+         ? new()
+         : new(LeaseError.CorruptedData("Unexpected trailing bytes in MQTT acknowledgement reply."));
    }
 
    public static Result<IReadOnlyList<LeaseSnapshot>, LeaseError> DecodeSnapshotsReply(ReadOnlySpan<byte> payload)
@@ -426,18 +462,18 @@ internal static class MqttLeaseWireProtocol
 
       var count = reader.ReadLittleEndian<int>();
 
-      if (count < 0 || count > reader.BytesRemaining)
+      if (count < 0 || count > reader.BytesRemaining / MinEncodedSnapshotBytes)
       {
          return new(LeaseError.CorruptedData("Invalid MQTT snapshot count."));
       }
 
-      var list = new List<LeaseSnapshot>(count);
+      var list = new List<LeaseSnapshot>(Math.Min(count, MaxInitialListCapacity));
 
       for (var i = 0; i < count; i++)
       {
          if (!LeaseBinaryCodec.TryReadResource(ref reader, out var resource) || reader.BytesRemaining < 1)
          {
-            return new(LeaseError.CorruptedData("Truncated MQTT snapshot item."));
+            return new(LeaseError.CorruptedData("Truncated or invalid MQTT snapshot item."));
          }
 
          var rawMode = reader.ReadByte();
@@ -447,24 +483,57 @@ internal static class MqttLeaseWireProtocol
             return new(LeaseError.CorruptedData("Invalid lease mode in MQTT snapshot item."));
          }
 
-         if (!LeaseBinaryCodec.TryReadUtf8String(ref reader, out var ownerId)
-            || !LeaseBinaryCodec.TryReadUtf8String(ref reader, out var leaseId)
+         if (!LeaseBinaryCodec.TryReadUtf8String(ref reader, out var ownerId, LeaseValidation.MaxIdentifierLength * 4)
+            || !LeaseBinaryCodec.TryReadUtf8String(ref reader, out var leaseId, LeaseValidation.MaxIdentifierLength * 4)
             || reader.BytesRemaining < 28)
          {
             return new(LeaseError.CorruptedData("Truncated MQTT snapshot fields."));
          }
 
+         if (LeaseValidation.ValidateOwnerId(ownerId).Failed || LeaseValidation.ValidateOwnerId(leaseId).Failed)
+         {
+            return new(LeaseError.CorruptedData("Invalid owner or lease identifier in MQTT snapshot item."));
+         }
+
          var token = new FencingToken(reader.ReadLittleEndian<ulong>());
-         var acquired = new DateTimeOffset(reader.ReadLittleEndian<long>(), TimeSpan.Zero);
-         var expires = new DateTimeOffset(reader.ReadLittleEndian<long>(), TimeSpan.Zero);
+
+         if (!token.IsValid)
+         {
+            return new(LeaseError.CorruptedData("Invalid zero fencing token in MQTT snapshot item."));
+         }
+
+         if (!LeaseBinaryCodec.TryReadUtcDateTimeOffset(ref reader, out var acquired)
+            || !LeaseBinaryCodec.TryReadUtcDateTimeOffset(ref reader, out var expires)
+            || reader.BytesRemaining < 4)
+         {
+            return new(LeaseError.CorruptedData("Invalid timestamp in MQTT snapshot item."));
+         }
+
          var maxConc = reader.ReadLittleEndian<int>();
+
+         if (maxConc < 1)
+         {
+            return new(LeaseError.CorruptedData("Invalid max concurrency in MQTT snapshot item."));
+         }
 
          if (!LeaseBinaryCodec.TryReadUtf8String(ref reader, out var meta))
          {
             return new(LeaseError.CorruptedData("Truncated MQTT snapshot metadata."));
          }
 
-         list.Add(new LeaseSnapshot(resource, (LeaseMode)rawMode, ownerId, leaseId, token, acquired, expires, maxConc, string.IsNullOrEmpty(meta) ? null : meta));
+         var normalizedMeta = string.IsNullOrEmpty(meta) ? null : meta;
+
+         if (LeaseValidation.ValidateMetadata(normalizedMeta).Failed)
+         {
+            return new(LeaseError.CorruptedData("Oversized metadata in MQTT snapshot item."));
+         }
+
+         list.Add(new LeaseSnapshot(resource, (LeaseMode)rawMode, ownerId, leaseId, token, acquired, expires, maxConc, normalizedMeta));
+      }
+
+      if (reader.BytesRemaining != 0)
+      {
+         return new(LeaseError.CorruptedData("Unexpected trailing bytes in MQTT snapshots reply."));
       }
 
       return new(list);
@@ -491,21 +560,26 @@ internal static class MqttLeaseWireProtocol
 
       var count = reader.ReadLittleEndian<int>();
 
-      if (count < 0 || count > reader.BytesRemaining)
+      if (count < 0 || count > reader.BytesRemaining / MinEncodedResourceBytes)
       {
          return new(LeaseError.CorruptedData("Invalid MQTT resources count."));
       }
 
-      var list = new List<LeaseResource>(count);
+      var list = new List<LeaseResource>(Math.Min(count, MaxInitialListCapacity));
 
       for (var i = 0; i < count; i++)
       {
          if (!LeaseBinaryCodec.TryReadResource(ref reader, out var resource))
          {
-            return new(LeaseError.CorruptedData("Truncated MQTT resource item."));
+            return new(LeaseError.CorruptedData("Truncated or invalid MQTT resource item."));
          }
 
          list.Add(resource);
+      }
+
+      if (reader.BytesRemaining != 0)
+      {
+         return new(LeaseError.CorruptedData("Unexpected trailing bytes in MQTT resources reply."));
       }
 
       return new(list);
@@ -518,9 +592,18 @@ internal static class MqttLeaseWireProtocol
          return LeaseError.CorruptedData("Truncated MQTT error reply.");
       }
 
-      var code = (LeaseErrorCode)reader.ReadByte();
-      return LeaseBinaryCodec.TryReadUtf8String(ref reader, out var msg)
-         ? LeaseError.Create(code, msg)
-         : LeaseError.CorruptedData("Truncated MQTT error message.");
+      var rawCode = reader.ReadByte();
+
+      if (!LeaseValidation.IsValidErrorCode(rawCode))
+      {
+         return LeaseError.CorruptedData("Invalid error code in MQTT error reply.");
+      }
+
+      if (!LeaseBinaryCodec.TryReadUtf8String(ref reader, out var msg) || reader.BytesRemaining != 0)
+      {
+         return LeaseError.CorruptedData("Truncated or malformed MQTT error message.");
+      }
+
+      return LeaseError.Create((LeaseErrorCode)rawCode, msg);
    }
 }

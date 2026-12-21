@@ -9,6 +9,9 @@ namespace Beskar.Leases.Raft;
 
 internal static class RaftLeaseWireProtocol
 {
+   private const int MinEncodedResourceBytes = 9;
+   private const int MaxInitialListCapacity = 1024;
+
    public const byte OpAcquire = 1;
    public const byte OpRenew = 2;
    public const byte OpRelease = 3;
@@ -289,18 +292,39 @@ internal static class RaftLeaseWireProtocol
          return new(LeaseError.CorruptedData("Invalid lease mode in Raft grant reply."));
       }
 
-      if (!LeaseBinaryCodec.TryReadUtf8String(ref reader, out var ownerId)
-         || !LeaseBinaryCodec.TryReadUtf8String(ref reader, out var leaseId)
+      if (!LeaseBinaryCodec.TryReadUtf8String(ref reader, out var ownerId, LeaseValidation.MaxIdentifierLength * 4)
+         || !LeaseBinaryCodec.TryReadUtf8String(ref reader, out var leaseId, LeaseValidation.MaxIdentifierLength * 4)
          || reader.BytesRemaining < 32)
       {
          return new(LeaseError.CorruptedData("Truncated Raft grant fields."));
       }
 
+      if (LeaseValidation.ValidateOwnerId(ownerId).Failed || LeaseValidation.ValidateOwnerId(leaseId).Failed)
+      {
+         return new(LeaseError.CorruptedData("Invalid owner or lease identifier in Raft grant reply."));
+      }
+
       var token = new FencingToken(reader.ReadLittleEndian<ulong>());
-      var acquired = new DateTimeOffset(reader.ReadLittleEndian<long>(), TimeSpan.Zero);
-      var expires = new DateTimeOffset(reader.ReadLittleEndian<long>(), TimeSpan.Zero);
+
+      if (!token.IsValid)
+      {
+         return new(LeaseError.CorruptedData("Invalid zero fencing token in Raft grant reply."));
+      }
+
+      if (!LeaseBinaryCodec.TryReadUtcDateTimeOffset(ref reader, out var acquired)
+         || !LeaseBinaryCodec.TryReadUtcDateTimeOffset(ref reader, out var expires)
+         || reader.BytesRemaining != 8)
+      {
+         return new(LeaseError.CorruptedData("Invalid timestamp or trailing bytes in Raft grant reply."));
+      }
+
       var active = reader.ReadLittleEndian<int>();
       var maxConc = reader.ReadLittleEndian<int>();
+
+      if (active < 1 || maxConc < 1)
+      {
+         return new(LeaseError.CorruptedData("Invalid holder or concurrency counts in Raft grant reply."));
+      }
 
       return new(new LeaseGrant(resource, (LeaseMode)rawMode, ownerId, leaseId, token, acquired, expires, active, maxConc));
    }
@@ -319,9 +343,9 @@ internal static class RaftLeaseWireProtocol
          return new(ReadError(ref reader));
       }
 
-      if (reader.BytesRemaining < 8)
+      if (reader.BytesRemaining != 8)
       {
-         return new(LeaseError.CorruptedData("Truncated Raft numeric reply."));
+         return new(LeaseError.CorruptedData("Invalid Raft numeric reply length."));
       }
 
       return new(reader.ReadLittleEndian<long>());
@@ -335,7 +359,15 @@ internal static class RaftLeaseWireProtocol
       }
 
       var reader = new ByteReader(payload);
-      return reader.ReadByte() != 0 ? new() : new(ReadError(ref reader));
+
+      if (reader.ReadByte() == 0)
+      {
+         return new(ReadError(ref reader));
+      }
+
+      return reader.BytesRemaining == 0
+         ? new()
+         : new(LeaseError.CorruptedData("Unexpected trailing bytes in Raft acknowledgement reply."));
    }
 
    public static Result<IReadOnlyList<LeaseResource>, LeaseError> DecodeResourcesReply(ReadOnlySpan<byte> payload)
@@ -359,21 +391,26 @@ internal static class RaftLeaseWireProtocol
 
       var count = reader.ReadLittleEndian<int>();
 
-      if (count < 0 || count > reader.BytesRemaining)
+      if (count < 0 || count > reader.BytesRemaining / MinEncodedResourceBytes)
       {
          return new(LeaseError.CorruptedData("Invalid Raft resources count."));
       }
 
-      var list = new List<LeaseResource>(count);
+      var list = new List<LeaseResource>(Math.Min(count, MaxInitialListCapacity));
 
       for (var i = 0; i < count; i++)
       {
          if (!LeaseBinaryCodec.TryReadResource(ref reader, out var resource))
          {
-            return new(LeaseError.CorruptedData("Truncated Raft resource item."));
+            return new(LeaseError.CorruptedData("Truncated or invalid Raft resource item."));
          }
 
          list.Add(resource);
+      }
+
+      if (reader.BytesRemaining != 0)
+      {
+         return new(LeaseError.CorruptedData("Unexpected trailing bytes in Raft resources reply."));
       }
 
       return new(list);
@@ -386,9 +423,18 @@ internal static class RaftLeaseWireProtocol
          return LeaseError.CorruptedData("Truncated Raft error payload.");
       }
 
-      var code = (LeaseErrorCode)reader.ReadByte();
-      return LeaseBinaryCodec.TryReadUtf8String(ref reader, out var msg)
-         ? LeaseError.Create(code, msg)
-         : LeaseError.CorruptedData("Truncated Raft error message.");
+      var rawCode = reader.ReadByte();
+
+      if (!LeaseValidation.IsValidErrorCode(rawCode))
+      {
+         return LeaseError.CorruptedData("Invalid error code in Raft error reply.");
+      }
+
+      if (!LeaseBinaryCodec.TryReadUtf8String(ref reader, out var msg) || reader.BytesRemaining != 0)
+      {
+         return LeaseError.CorruptedData("Truncated or malformed Raft error message.");
+      }
+
+      return LeaseError.Create((LeaseErrorCode)rawCode, msg);
    }
 }

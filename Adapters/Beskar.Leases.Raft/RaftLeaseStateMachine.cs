@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using Beskar.Leases.Contracts.Enums;
 using Beskar.Leases.Contracts.Models;
 using Beskar.Leases.Contracts.Primitives;
@@ -9,19 +10,24 @@ using Beskar.Networking.Raft.StateMachine;
 namespace Beskar.Leases.Raft;
 
 /// <summary>
-/// Deterministic <see cref="IRaftStateMachine"/> replicating exclusive locks, writer-fair reader-writer locks
+/// Deterministic <see cref="IRaftStateMachine"/> replicating exclusive locks, reader-writer locks
 /// with upgrade/downgrade, counting semaphores, bulk owner eviction, and strictly monotonic fencing tokens
 /// across a <c>Beskar.Networking.Raft</c> cluster.
 /// </summary>
 public sealed class RaftLeaseStateMachine : IRaftStateMachine, IAsyncDisposable
 {
+   private const uint RaftSnapshotMagic = 0x524C5342u;
+   private const byte RaftSnapshotVersion = 1;
+   private const int RaftSnapshotHeaderLength = 13;
+
    private readonly InMemoryLeaseStore _localStore;
    private ulong _lastAppliedIndex;
+   private long _lastReplicatedUtcTicks;
 
    /// <summary>Initializes a new <see cref="RaftLeaseStateMachine"/>.</summary>
    public RaftLeaseStateMachine(InMemoryLeaseStoreOptions? options = null, TimeProvider? timeProvider = null)
    {
-      _localStore = new InMemoryLeaseStore(options, timeProvider);
+      _localStore = new InMemoryLeaseStore(options, timeProvider, trackPendingWriters: false);
    }
 
    /// <summary>Gets the highest Raft log index applied to this state machine.</summary>
@@ -116,8 +122,16 @@ public sealed class RaftLeaseStateMachine : IRaftStateMachine, IAsyncDisposable
    /// <inheritdoc />
    public ValueTask<ReadOnlyMemory<byte>> TakeSnapshotAsync(CancellationToken ct = default)
    {
-      using var snapshot = _localStore.ExportBinarySnapshot();
-      return ValueTask.FromResult<ReadOnlyMemory<byte>>(snapshot.Span.ToArray());
+      var replicatedTicks = Interlocked.Read(ref _lastReplicatedUtcTicks);
+      using var inner = _localStore.ExportBinarySnapshotAt(replicatedTicks > 0 ? replicatedTicks : -1L);
+
+      var bytes = new byte[RaftSnapshotHeaderLength + inner.Length];
+      BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(0, 4), RaftSnapshotMagic);
+      bytes[4] = RaftSnapshotVersion;
+      BinaryPrimitives.WriteInt64LittleEndian(bytes.AsSpan(5, 8), replicatedTicks);
+      inner.Span.CopyTo(bytes.AsSpan(RaftSnapshotHeaderLength));
+
+      return ValueTask.FromResult<ReadOnlyMemory<byte>>(bytes);
    }
 
    /// <inheritdoc />
@@ -129,11 +143,42 @@ public sealed class RaftLeaseStateMachine : IRaftStateMachine, IAsyncDisposable
    {
       if (!snapshot.IsEmpty)
       {
-         var restored = _localStore.RestoreBinarySnapshot(snapshot.Span);
+         var span = snapshot.Span;
 
-         if (restored.Failed)
+         if (span.Length >= RaftSnapshotHeaderLength
+            && BinaryPrimitives.ReadUInt32LittleEndian(span) == RaftSnapshotMagic)
          {
-            throw new InvalidOperationException($"Failed to restore Raft lease snapshot: {restored.Error}");
+            if (span[4] != RaftSnapshotVersion)
+            {
+               throw new InvalidOperationException($"Unsupported Raft lease snapshot version: {span[4]}.");
+            }
+
+            var savedTicks = BinaryPrimitives.ReadInt64LittleEndian(span.Slice(5, 8));
+
+            if (!LeaseValidation.IsValidUtcTicks(savedTicks))
+            {
+               throw new InvalidOperationException("Raft lease snapshot contained an out-of-range replicated timestamp.");
+            }
+
+            var restored = _localStore.RestoreBinarySnapshot(span[RaftSnapshotHeaderLength..]);
+
+            if (restored.Failed)
+            {
+               throw new InvalidOperationException($"Failed to restore Raft lease snapshot: {restored.Error}");
+            }
+
+            Interlocked.Exchange(ref _lastReplicatedUtcTicks, savedTicks);
+         }
+         else
+         {
+            var restored = _localStore.RestoreBinarySnapshot(span);
+
+            if (restored.Failed)
+            {
+               throw new InvalidOperationException($"Failed to restore Raft lease snapshot: {restored.Error}");
+            }
+
+            Interlocked.Exchange(ref _lastReplicatedUtcTicks, 0L);
          }
       }
 
@@ -151,12 +196,17 @@ public sealed class RaftLeaseStateMachine : IRaftStateMachine, IAsyncDisposable
          return RaftLeaseWireProtocol.EncodeErrorReply(LeaseError.CorruptedData("Truncated Raft acquire timestamp."));
       }
 
-      var nowTicks = reader.ReadLittleEndian<long>();
+      var rawTicks = reader.ReadLittleEndian<long>();
+
+      if (!LeaseValidation.IsValidUtcTicks(rawTicks))
+      {
+         return RaftLeaseWireProtocol.EncodeErrorReply(LeaseError.CorruptedData("Raft acquire timestamp is out of UTC range."));
+      }
 
       if (!LeaseBinaryCodec.TryReadResource(ref reader, out var resource)
          || reader.BytesRemaining < 1)
       {
-         return RaftLeaseWireProtocol.EncodeErrorReply(LeaseError.CorruptedData("Truncated Raft acquire resource."));
+         return RaftLeaseWireProtocol.EncodeErrorReply(LeaseError.CorruptedData("Truncated or invalid Raft acquire resource."));
       }
 
       var rawMode = reader.ReadByte();
@@ -176,13 +226,14 @@ public sealed class RaftLeaseStateMachine : IRaftStateMachine, IAsyncDisposable
       var ttl = TimeSpan.FromTicks(reader.ReadLittleEndian<long>());
       var maxConc = reader.ReadLittleEndian<int>();
 
-      if (!LeaseBinaryCodec.TryReadUtf8String(ref reader, out var metadata))
+      if (!LeaseBinaryCodec.TryReadUtf8String(ref reader, out var metadata) || reader.BytesRemaining != 0)
       {
-         return RaftLeaseWireProtocol.EncodeErrorReply(LeaseError.CorruptedData("Truncated Raft acquire metadata."));
+         return RaftLeaseWireProtocol.EncodeErrorReply(LeaseError.CorruptedData("Truncated or malformed Raft acquire metadata."));
       }
 
+      var effectiveTicks = AdvanceReplicatedTimestamp(rawTicks);
       var req = new LeaseAcquireRequest(resource, (LeaseMode)rawMode, ownerId, leaseId, ttl, maxConc, string.IsNullOrEmpty(metadata) ? null : metadata);
-      var result = _localStore.TryAcquireAt(req, nowTicks);
+      var result = _localStore.TryAcquireAt(req, effectiveTicks);
       return result.Failed
          ? RaftLeaseWireProtocol.EncodeErrorReply(result.Error)
          : RaftLeaseWireProtocol.EncodeGrantReply(result.Success);
@@ -195,19 +246,25 @@ public sealed class RaftLeaseStateMachine : IRaftStateMachine, IAsyncDisposable
          return RaftLeaseWireProtocol.EncodeErrorReply(LeaseError.CorruptedData("Truncated Raft renew timestamp."));
       }
 
-      var nowTicks = reader.ReadLittleEndian<long>();
+      var rawTicks = reader.ReadLittleEndian<long>();
+
+      if (!LeaseValidation.IsValidUtcTicks(rawTicks))
+      {
+         return RaftLeaseWireProtocol.EncodeErrorReply(LeaseError.CorruptedData("Raft renew timestamp is out of UTC range."));
+      }
 
       if (!LeaseBinaryCodec.TryReadResource(ref reader, out var resource)
          || !LeaseBinaryCodec.TryReadUtf8String(ref reader, out var leaseId)
-         || reader.BytesRemaining < 16)
+         || reader.BytesRemaining != 16)
       {
-         return RaftLeaseWireProtocol.EncodeErrorReply(LeaseError.CorruptedData("Truncated Raft renew fields."));
+         return RaftLeaseWireProtocol.EncodeErrorReply(LeaseError.CorruptedData("Truncated or malformed Raft renew fields."));
       }
 
       var token = new FencingToken(reader.ReadLittleEndian<ulong>());
       var ttl = TimeSpan.FromTicks(reader.ReadLittleEndian<long>());
+      var effectiveTicks = AdvanceReplicatedTimestamp(rawTicks);
 
-      var result = _localStore.RenewAt(resource, leaseId, token, ttl, nowTicks);
+      var result = _localStore.RenewAt(resource, leaseId, token, ttl, effectiveTicks);
       return result.Failed
          ? RaftLeaseWireProtocol.EncodeErrorReply(result.Error)
          : RaftLeaseWireProtocol.EncodeLongReply(result.Success.UtcTicks);
@@ -217,13 +274,14 @@ public sealed class RaftLeaseStateMachine : IRaftStateMachine, IAsyncDisposable
    {
       if (!LeaseBinaryCodec.TryReadResource(ref reader, out var resource)
          || !LeaseBinaryCodec.TryReadUtf8String(ref reader, out var leaseId)
-         || reader.BytesRemaining < 8)
+         || reader.BytesRemaining != 8)
       {
-         return RaftLeaseWireProtocol.EncodeErrorReply(LeaseError.CorruptedData("Truncated Raft release fields."));
+         return RaftLeaseWireProtocol.EncodeErrorReply(LeaseError.CorruptedData("Truncated or malformed Raft release fields."));
       }
 
       var token = new FencingToken(reader.ReadLittleEndian<ulong>());
-      var result = _localStore.Release(resource, leaseId, token);
+      var effectiveTicks = Interlocked.Read(ref _lastReplicatedUtcTicks);
+      var result = _localStore.ReleaseAt(resource, leaseId, token, effectiveTicks);
       return result.Failed
          ? RaftLeaseWireProtocol.EncodeErrorReply(result.Error)
          : RaftLeaseWireProtocol.EncodeOkReply();
@@ -232,12 +290,14 @@ public sealed class RaftLeaseStateMachine : IRaftStateMachine, IAsyncDisposable
    private byte[] ApplyForceRevoke(ref ByteReader reader)
    {
       if (!LeaseBinaryCodec.TryReadResource(ref reader, out var resource)
-         || !LeaseBinaryCodec.TryReadUtf8String(ref reader, out var leaseId))
+         || !LeaseBinaryCodec.TryReadUtf8String(ref reader, out var leaseId)
+         || reader.BytesRemaining != 0)
       {
-         return RaftLeaseWireProtocol.EncodeErrorReply(LeaseError.CorruptedData("Truncated Raft revoke fields."));
+         return RaftLeaseWireProtocol.EncodeErrorReply(LeaseError.CorruptedData("Truncated or malformed Raft revoke fields."));
       }
 
-      var result = _localStore.ForceRevoke(resource, string.IsNullOrEmpty(leaseId) ? null : leaseId);
+      var effectiveTicks = Interlocked.Read(ref _lastReplicatedUtcTicks);
+      var result = _localStore.ForceRevokeAt(resource, string.IsNullOrEmpty(leaseId) ? null : leaseId, effectiveTicks);
       return result.Failed
          ? RaftLeaseWireProtocol.EncodeErrorReply(result.Error)
          : RaftLeaseWireProtocol.EncodeLongReply(result.Success);
@@ -245,13 +305,20 @@ public sealed class RaftLeaseStateMachine : IRaftStateMachine, IAsyncDisposable
 
    private byte[] ApplyPurge(ref ByteReader reader)
    {
-      if (reader.BytesRemaining < 8)
+      if (reader.BytesRemaining != 8)
       {
-         return RaftLeaseWireProtocol.EncodeErrorReply(LeaseError.CorruptedData("Truncated Raft purge timestamp."));
+         return RaftLeaseWireProtocol.EncodeErrorReply(LeaseError.CorruptedData("Truncated or malformed Raft purge timestamp."));
       }
 
-      var nowTicks = reader.ReadLittleEndian<long>();
-      var result = _localStore.PurgeExpiredAt(nowTicks);
+      var rawTicks = reader.ReadLittleEndian<long>();
+
+      if (!LeaseValidation.IsValidUtcTicks(rawTicks))
+      {
+         return RaftLeaseWireProtocol.EncodeErrorReply(LeaseError.CorruptedData("Raft purge timestamp is out of UTC range."));
+      }
+
+      var effectiveTicks = AdvanceReplicatedTimestamp(rawTicks);
+      var result = _localStore.PurgeExpiredAt(effectiveTicks);
       return result.Failed
          ? RaftLeaseWireProtocol.EncodeErrorReply(result.Error)
          : RaftLeaseWireProtocol.EncodeLongReply(result.Success);
@@ -264,18 +331,24 @@ public sealed class RaftLeaseStateMachine : IRaftStateMachine, IAsyncDisposable
          return RaftLeaseWireProtocol.EncodeErrorReply(LeaseError.CorruptedData("Truncated Raft upgrade timestamp."));
       }
 
-      var nowTicks = reader.ReadLittleEndian<long>();
+      var rawTicks = reader.ReadLittleEndian<long>();
+
+      if (!LeaseValidation.IsValidUtcTicks(rawTicks))
+      {
+         return RaftLeaseWireProtocol.EncodeErrorReply(LeaseError.CorruptedData("Raft upgrade timestamp is out of UTC range."));
+      }
 
       if (!LeaseBinaryCodec.TryReadResource(ref reader, out var resource)
          || !LeaseBinaryCodec.TryReadUtf8String(ref reader, out var leaseId)
-         || reader.BytesRemaining < 16)
+         || reader.BytesRemaining != 16)
       {
-         return RaftLeaseWireProtocol.EncodeErrorReply(LeaseError.CorruptedData("Truncated Raft upgrade fields."));
+         return RaftLeaseWireProtocol.EncodeErrorReply(LeaseError.CorruptedData("Truncated or malformed Raft upgrade fields."));
       }
 
       var token = new FencingToken(reader.ReadLittleEndian<ulong>());
       var ttl = TimeSpan.FromTicks(reader.ReadLittleEndian<long>());
-      var result = _localStore.UpgradeAt(resource, leaseId, token, ttl, nowTicks);
+      var effectiveTicks = AdvanceReplicatedTimestamp(rawTicks);
+      var result = _localStore.UpgradeAt(resource, leaseId, token, ttl, effectiveTicks);
 
       return result.Failed
          ? RaftLeaseWireProtocol.EncodeErrorReply(result.Error)
@@ -289,18 +362,24 @@ public sealed class RaftLeaseStateMachine : IRaftStateMachine, IAsyncDisposable
          return RaftLeaseWireProtocol.EncodeErrorReply(LeaseError.CorruptedData("Truncated Raft downgrade timestamp."));
       }
 
-      var nowTicks = reader.ReadLittleEndian<long>();
+      var rawTicks = reader.ReadLittleEndian<long>();
+
+      if (!LeaseValidation.IsValidUtcTicks(rawTicks))
+      {
+         return RaftLeaseWireProtocol.EncodeErrorReply(LeaseError.CorruptedData("Raft downgrade timestamp is out of UTC range."));
+      }
 
       if (!LeaseBinaryCodec.TryReadResource(ref reader, out var resource)
          || !LeaseBinaryCodec.TryReadUtf8String(ref reader, out var leaseId)
-         || reader.BytesRemaining < 16)
+         || reader.BytesRemaining != 16)
       {
-         return RaftLeaseWireProtocol.EncodeErrorReply(LeaseError.CorruptedData("Truncated Raft downgrade fields."));
+         return RaftLeaseWireProtocol.EncodeErrorReply(LeaseError.CorruptedData("Truncated or malformed Raft downgrade fields."));
       }
 
       var token = new FencingToken(reader.ReadLittleEndian<ulong>());
       var ttl = TimeSpan.FromTicks(reader.ReadLittleEndian<long>());
-      var result = _localStore.DowngradeAt(resource, leaseId, token, ttl, nowTicks);
+      var effectiveTicks = AdvanceReplicatedTimestamp(rawTicks);
+      var result = _localStore.DowngradeAt(resource, leaseId, token, ttl, effectiveTicks);
 
       return result.Failed
          ? RaftLeaseWireProtocol.EncodeErrorReply(result.Error)
@@ -309,14 +388,33 @@ public sealed class RaftLeaseStateMachine : IRaftStateMachine, IAsyncDisposable
 
    private byte[] ApplyRevokeByOwner(ref ByteReader reader)
    {
-      if (!LeaseBinaryCodec.TryReadUtf8String(ref reader, out var ownerId))
+      if (!LeaseBinaryCodec.TryReadUtf8String(ref reader, out var ownerId) || reader.BytesRemaining != 0)
       {
-         return RaftLeaseWireProtocol.EncodeErrorReply(LeaseError.CorruptedData("Truncated Raft revoke-by-owner payload."));
+         return RaftLeaseWireProtocol.EncodeErrorReply(LeaseError.CorruptedData("Truncated or malformed Raft revoke-by-owner payload."));
       }
 
-      var result = _localStore.RevokeByOwner(ownerId);
+      var effectiveTicks = Interlocked.Read(ref _lastReplicatedUtcTicks);
+      var result = _localStore.RevokeByOwnerAt(ownerId, effectiveTicks);
       return result.Failed
          ? RaftLeaseWireProtocol.EncodeErrorReply(result.Error)
          : RaftLeaseWireProtocol.EncodeResourcesReply(result.Success);
+   }
+
+   private long AdvanceReplicatedTimestamp(long candidateTicks)
+   {
+      while (true)
+      {
+         var current = Interlocked.Read(ref _lastReplicatedUtcTicks);
+
+         if (candidateTicks <= current)
+         {
+            return current;
+         }
+
+         if (Interlocked.CompareExchange(ref _lastReplicatedUtcTicks, candidateTicks, current) == current)
+         {
+            return candidateTicks;
+         }
+      }
    }
 }
